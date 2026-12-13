@@ -46,6 +46,15 @@ class RMSL321Capture {
       return -2;
     }
 
+    // Best-effort: disable IR structured-light laser projector to reduce USB power
+    // draw (prevents brownout disconnects) and remove speckle dots for passive stereo.
+    if (auto pec = dev_->setProjectorEnabled(false)) {
+      std::fprintf(stderr, "[RMSL321] Note: setProjectorEnabled(false) returned: %s\n",
+                   pec.message().c_str());
+    } else {
+      std::fprintf(stderr, "[RMSL321] Laser projector disabled (passive stereo mode).\n");
+    }
+
     rmsl::Config cfg;
     // Enable lowest-overhead Color + Depth alongside Infrared (required in rgb+depth+ir mode)
     const auto color_profs = dev_->queryStreamProfiles(rmsl::StreamType::Color);
