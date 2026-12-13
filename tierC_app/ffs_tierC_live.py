@@ -284,7 +284,8 @@ class UVCDualSource(StereoSourceBase):
 class RMSL321StereoSource(StereoSourceBase):
     """
     Native Rockchip RMSL321 Stereo Infrared source via librmsl321_cap.so (RMSLSDK 1.0.9).
-    Produces synchronized 640x540 (or 1280x1080) landscape BGR stereo pairs (GRAY2BGR).
+    Produces synchronized 640x540 (or 1280x1080) landscape BGR stereo pairs (GRAY2BGR),
+    with automatic USB disconnect/re-enumeration recovery.
     """
 
     def __init__(self, high_res: bool = False, swap_lr: bool = False, rotate_180: bool = False) -> None:
@@ -304,18 +305,16 @@ class RMSL321StereoSource(StereoSourceBase):
         self._lib.rmsl_cap_close.argtypes = [ctypes.c_void_p]
         self._lib.rmsl_cap_close.restype = None
 
-        w = ctypes.c_int(0)
-        h = ctypes.c_int(0)
-        self._handle = self._lib.rmsl_cap_open(1 if high_res else 0, ctypes.byref(w), ctypes.byref(h))
-        if not self._handle:
-            raise RuntimeError(
-                "Failed to open RMSL321 via RMSLSDK! Make sure RMSL321 is connected with a USB 3.0 cable "
-                "into a USB 3.0 blue port (`lsusb -t` should show 5000M or 10000M, not 480M)."
-            )
-        self._w = int(w.value)
-        self._h = int(h.value)
+        self._high_res = high_res
         self._swap_lr = swap_lr
         self._rotate_180 = rotate_180
+        self._handle = None
+        self._w = 1280 if high_res else 640
+        self._h = 1080 if high_res else 540
+        if not self._open_device():
+            raise RuntimeError(
+                "Failed to open RMSL321 via RMSLSDK! Check USB connection and usb_profile."
+            )
 
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
@@ -323,17 +322,52 @@ class RMSL321StereoSource(StereoSourceBase):
         self._stop = False
         self._th = threading.Thread(target=self._loop, daemon=True)
         self._th.start()
-        print(f"[RMSL321] Live stereo IR stream started: {self._w}x{self._h} (high_res={high_res})")
+        print(f"[RMSL321] Live stereo IR stream started: {self._w}x{self._h} (high_res={high_res}, auto-reconnect=ON)")
+
+    def _open_device(self) -> bool:
+        if self._handle:
+            self._lib.rmsl_cap_close(self._handle)
+            self._handle = None
+        w = ctypes.c_int(0)
+        h = ctypes.c_int(0)
+        handle = self._lib.rmsl_cap_open(1 if self._high_res else 0, ctypes.byref(w), ctypes.byref(h))
+        if not handle:
+            return False
+        self._handle = handle
+        self._w = int(w.value)
+        self._h = int(h.value)
+        return True
 
     def _loop(self) -> None:
         buf_l = np.empty((self._h, self._w), dtype=np.uint8)
         buf_r = np.empty((self._h, self._w), dtype=np.uint8)
         ptr_l = buf_l.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
         ptr_r = buf_r.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        consecutive_errs = 0
         while not self._stop:
+            if not self._handle:
+                time.sleep(1.0)
+                if self._open_device():
+                    print("[RMSL321] Reconnected successfully!")
+                    buf_l = np.empty((self._h, self._w), dtype=np.uint8)
+                    buf_r = np.empty((self._h, self._w), dtype=np.uint8)
+                    ptr_l = buf_l.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                    ptr_r = buf_r.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+                    consecutive_errs = 0
+                continue
+
             ret = self._lib.rmsl_cap_read(self._handle, ptr_l, ptr_r, 1500)
             if ret != 0:
+                consecutive_errs += 1
+                time.sleep(0.05)
+                if consecutive_errs >= 3:
+                    print(f"[RMSL321] Stream stalled/disconnected (ret={ret}), reconnecting...")
+                    self._lib.rmsl_cap_close(self._handle)
+                    self._handle = None
+                    consecutive_errs = 0
                 continue
+
+            consecutive_errs = 0
             l_bgr = cv2.cvtColor(buf_l, cv2.COLOR_GRAY2BGR)
             r_bgr = cv2.cvtColor(buf_r, cv2.COLOR_GRAY2BGR)
             if self._rotate_180:
@@ -533,8 +567,8 @@ def main() -> None:
             canvas = np.concatenate([left_vis, disp_vis], axis=1)
 
             hud = (
-                f"FFS TierC ({engine.backend}) | BPU: {tm['bpu_e2e_ms']:.1f}ms ({tm['bpu_fps']:.1f} FPS) "
-                f"| Loop: {fps_ema:.1f} FPS | Disp: [{disp_low.min():.1f}, {disp_low.max():.1f}]"
+                f"#{frame_cnt} | BPU:{tm['bpu_e2e_ms']:.1f}ms ({tm['bpu_fps']:.1f}FPS) "
+                f"| Cam:{fps_ema:.1f}FPS | Disp:[{disp_low.min():.1f},{disp_low.max():.1f}]"
             )
             cv2.rectangle(canvas, (0, 0), (canvas.shape[1], 24), (0, 0, 0), -1)
             cv2.putText(canvas, hud, (6, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 180), 1, cv2.LINE_AA)
