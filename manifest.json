@@ -1,0 +1,98 @@
+﻿[
+    {
+        "tier":  "tierA",
+        "module":  "TierA_M1_featurenet__TrackB_4D",
+        "file":  "tierA/s100_TierA_M1_featurenet_TrackB_4D.hbm",
+        "size_bytes":  45222544,
+        "size_mb":  43.13,
+        "sha256":  "50fd481e9344a62a056d1a7d7e3eff7a886b041276ffb903c52cef0521bc5a4c"
+    },
+    {
+        "tier":  "tierA",
+        "module":  "TierA_M2_costnet__TrackB_4D",
+        "file":  "tierA/s100_TierA_M2_costnet_TrackB_4D.hbm",
+        "size_bytes":  79736736,
+        "size_mb":  76.04,
+        "sha256":  "12d95404052d37c8d6ab35fa0fbb037458dc5f1abde65c3515a1b8ce114864f2"
+    },
+    {
+        "tier":  "tierA",
+        "module":  "TierA_M3_refine_E2_step__TrackB_4D",
+        "file":  "tierA/s100_TierA_M3_refine_E2_step_TrackB_4D.hbm",
+        "size_bytes":  96563048,
+        "size_mb":  92.09,
+        "sha256":  "f55bd556f75eeaed6f193cb009820472dd48e6a8c0459c15ffbd1376c9207e59"
+    },
+    {
+        "tier":  "tierA",
+        "module":  "TierA_M4_upsample__TrackB_4D",
+        "file":  "tierA/s100_TierA_M4_upsample_TrackB_4D.hbm",
+        "size_bytes":  4480408,
+        "size_mb":  4.27,
+        "sha256":  "652620821e7ecee90986184cfe80c5be43dd221472f39caacc65af9d2b9c4814"
+    },
+    {
+        "tier":  "tierB",
+        "module":  "TierB_M1_featurenet__TrackB_4D",
+        "file":  "tierB/s100_TierB_M1_featurenet_TrackB_4D.hbm",
+        "size_bytes":  26576072,
+        "size_mb":  25.34,
+        "sha256":  "8730c182ecd1203838cb9453f5e40422c474958c26bb514b60748c88285cb5e2"
+    },
+    {
+        "tier":  "tierB",
+        "module":  "TierB_M2_costnet__TrackB_4D",
+        "file":  "tierB/s100_TierB_M2_costnet_TrackB_4D.hbm",
+        "size_bytes":  27226256,
+        "size_mb":  25.96,
+        "sha256":  "c19dca394c87bd9faa4ed2ca1c0828eb8b6c913606e2a7563c56f86d324b472c"
+    },
+    {
+        "tier":  "tierB",
+        "module":  "TierB_M3_refine_E2_step__TrackB_4D",
+        "file":  "tierB/s100_TierB_M3_refine_E2_step_TrackB_4D.hbm",
+        "size_bytes":  110694144,
+        "size_mb":  105.57,
+        "sha256":  "b906e34c8893a4cef57feb67690cfc858a4cd233815c02f5b9e07ec871429297"
+    },
+    {
+        "tier":  "tierB",
+        "module":  "TierB_M4_upsample__TrackB_4D",
+        "file":  "tierB/s100_TierB_M4_upsample_TrackB_4D.hbm",
+        "size_bytes":  1273648,
+        "size_mb":  1.21,
+        "sha256":  "e6d068c58c8673c8ec8ae5b8751439b05444ad1ea87e563d4b020eab156f2c1b"
+    },
+    {
+        "tier":  "tierC",
+        "module":  "TierC_M1_featurenet__TrackB_4D",
+        "file":  "tierC/s100_TierC_M1_featurenet_TrackB_4D.hbm",
+        "size_bytes":  19139112,
+        "size_mb":  18.25,
+        "sha256":  "e485cca4ce2e4b83f7195fbdf59df151273d260290740773b1b8e98dba19580d"
+    },
+    {
+        "tier":  "tierC",
+        "module":  "TierC_M2_costnet__TrackB_4D",
+        "file":  "tierC/s100_TierC_M2_costnet_TrackB_4D.hbm",
+        "size_bytes":  20019000,
+        "size_mb":  19.09,
+        "sha256":  "bd7369231cbe11d06f0cb8822578434dec84ebe960c55f0aba4d166b64d2229d"
+    },
+    {
+        "tier":  "tierC",
+        "module":  "TierC_M3_refine_E2_step__TrackB_4D",
+        "file":  "tierC/s100_TierC_M3_refine_E2_step_TrackB_4D.hbm",
+        "size_bytes":  36610760,
+        "size_mb":  34.91,
+        "sha256":  "62a9828a17546ddf6d16f7a77ae1c244afb503ba34cc8d8040d42a60487a7959"
+    },
+    {
+        "tier":  "tierC",
+        "module":  "TierC_M4_upsample__TrackB_4D",
+        "file":  "tierC/s100_TierC_M4_upsample_TrackB_4D.hbm",
+        "size_bytes":  2512136,
+        "size_mb":  2.4,
+        "sha256":  "2167a8ac72e8f04903c65d51a95e82baf731f6c84b41f1c46c589bc037229bc4"
+    }
+]
