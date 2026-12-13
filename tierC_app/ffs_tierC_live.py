@@ -19,6 +19,7 @@ Preview modes:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import http.server
 import socketserver
 import threading
@@ -280,6 +281,86 @@ class UVCDualSource(StereoSourceBase):
         self.cap_r.release()
 
 
+class RMSL321StereoSource(StereoSourceBase):
+    """
+    Native Rockchip RMSL321 Stereo Infrared source via librmsl321_cap.so (RMSLSDK 1.0.9).
+    Produces synchronized 640x540 (or 1280x1080) landscape BGR stereo pairs (GRAY2BGR).
+    """
+
+    def __init__(self, high_res: bool = False, swap_lr: bool = False, rotate_180: bool = False) -> None:
+        so_path = Path(__file__).resolve().parent / "librmsl321_cap.so"
+        if not so_path.exists():
+            raise FileNotFoundError(f"Missing {so_path}. Run build_rmsl321_cap.sh first.")
+        self._lib = ctypes.CDLL(str(so_path))
+        self._lib.rmsl_cap_open.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+        self._lib.rmsl_cap_open.restype = ctypes.c_void_p
+        self._lib.rmsl_cap_read.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int,
+        ]
+        self._lib.rmsl_cap_read.restype = ctypes.c_int
+        self._lib.rmsl_cap_close.argtypes = [ctypes.c_void_p]
+        self._lib.rmsl_cap_close.restype = None
+
+        w = ctypes.c_int(0)
+        h = ctypes.c_int(0)
+        self._handle = self._lib.rmsl_cap_open(1 if high_res else 0, ctypes.byref(w), ctypes.byref(h))
+        if not self._handle:
+            raise RuntimeError(
+                "Failed to open RMSL321 via RMSLSDK! Make sure RMSL321 is connected with a USB 3.0 cable "
+                "into a USB 3.0 blue port (`lsusb -t` should show 5000M or 10000M, not 480M)."
+            )
+        self._w = int(w.value)
+        self._h = int(h.value)
+        self._swap_lr = swap_lr
+        self._rotate_180 = rotate_180
+
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pair: Optional[Tuple[np.ndarray, np.ndarray]] = None
+        self._stop = False
+        self._th = threading.Thread(target=self._loop, daemon=True)
+        self._th.start()
+        print(f"[RMSL321] Live stereo IR stream started: {self._w}x{self._h} (high_res={high_res})")
+
+    def _loop(self) -> None:
+        buf_l = np.empty((self._h, self._w), dtype=np.uint8)
+        buf_r = np.empty((self._h, self._w), dtype=np.uint8)
+        ptr_l = buf_l.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        ptr_r = buf_r.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+        while not self._stop:
+            ret = self._lib.rmsl_cap_read(self._handle, ptr_l, ptr_r, 1500)
+            if ret != 0:
+                continue
+            l_bgr = cv2.cvtColor(buf_l, cv2.COLOR_GRAY2BGR)
+            r_bgr = cv2.cvtColor(buf_r, cv2.COLOR_GRAY2BGR)
+            if self._rotate_180:
+                l_bgr = cv2.rotate(l_bgr, cv2.ROTATE_180)
+                r_bgr = cv2.rotate(r_bgr, cv2.ROTATE_180)
+            if self._swap_lr:
+                l_bgr, r_bgr = r_bgr, l_bgr
+            with self._cond:
+                self._pair = (l_bgr, r_bgr)
+                self._cond.notify_all()
+
+    def read(self, timeout: float = 2.0) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        with self._cond:
+            if self._pair is None:
+                self._cond.wait(timeout=timeout)
+            pair = self._pair
+            self._pair = None
+            return pair
+
+    def close(self) -> None:
+        self._stop = True
+        self._th.join(timeout=2.0)
+        if self._handle:
+            self._lib.rmsl_cap_close(self._handle)
+            self._handle = None
+
+
 class ROS2StereoSource(StereoSourceBase):
     """
     ROS 2 Humble stereo subscriber (works directly with Inuitive/Xming RMSL321 `inuros2` node!).
@@ -377,8 +458,9 @@ class ROS2StereoSource(StereoSourceBase):
 # ---------------------------------------------------------------------------
 def main() -> None:
     ap = argparse.ArgumentParser(description="RDK S100 Tier C Live Stereo Disparity & Web Viewer")
-    ap.add_argument("--source", choices=["ros2", "uvc_sbs", "uvc_dual", "demo"], default="ros2",
-                    help="Stereo input source (use 'ros2' for RMSL321 via inuros2, 'uvc_sbs' for UVC stereo, 'demo' to test viewer)")
+    ap.add_argument("--source", choices=["rmsl321", "ros2", "uvc_sbs", "uvc_dual", "demo"], default="rmsl321",
+                    help="Stereo input source ('rmsl321' for Rockchip RMSL321, 'ros2', 'uvc_sbs', 'uvc_dual', 'demo')")
+    ap.add_argument("--high-res", action="store_true", help="Use 1280x1080 IR mode on RMSL321 (default: 640x540)")
     ap.add_argument("--model-dir", default="/root/ffs_tierC_deploy/models")
     ap.add_argument("--iters", type=int, default=8)
     ap.add_argument("--calib", type=str, default=None, help="Optional stereo_calib.npz for cv2.remap rectification")
@@ -408,8 +490,10 @@ def main() -> None:
     print(f"[Live] Engine ready: backend={engine.backend}, load={engine.load_timings_ms}")
     rectifier = StereoRectifier(args.calib)
 
-    if args.source == "demo":
-        src: StereoSourceBase = DemoStereoSource(args.sample_dir)
+    if args.source == "rmsl321":
+        src: StereoSourceBase = RMSL321StereoSource(high_res=args.high_res, swap_lr=args.swap_lr, rotate_180=args.rotate_180)
+    elif args.source == "demo":
+        src = DemoStereoSource(args.sample_dir)
     elif args.source == "uvc_sbs":
         src = UVCSideBySideSource(args.dev, args.width, args.height, args.fps, args.swap_lr, args.rotate_180)
     elif args.source == "uvc_dual":
