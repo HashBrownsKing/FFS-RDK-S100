@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 """
 Fast-FoundationStereo Tier C (256x320, D'=32, K*=8) End-to-End BPU Runtime
-for D-Robotics RDK S100 (Nash-e, UCP / HBRT 4.7.5, hbm_runtime).
+for D-Robotics RDK S100 (Nash-e, UCP 3.13.6 / HBRT 4.7.5).
 
-Pipeline:
-  Left/Right RGB -> ImageNet Norm (1, 3, 256, 320)
-    -> M1_featurenet.hbm
-    -> M2_costnet.hbm
-    -> 8 x M3_refine_E2_step.hbm
-    -> M4_upsample.hbm
-    -> Disparity (256, 320) [optionally rescaled to original WxH with disp * (orig_W / 320)]
+Backends:
+  - cpp    : Zero-copy C++ UCP/DNN engine (libffs_tierC_zc.so). All 15 intermediate
+             tensors stay permanently in BPU physical DMA memory with ping-pong buffers
+             for M3 iterations, plus fused C++ BGR->RGB+ImageNet normalization (~18 FPS!).
+  - python : Fallback hbm_runtime Python backend (~8.7 FPS due to per-step NumPy copies).
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
+import ctypes
 import json
-import os
 import re
 import time
 from pathlib import Path
@@ -25,7 +22,6 @@ from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
-from hbm_runtime import HB_HBMRuntime
 
 
 IMAGENET_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32).reshape(1, 3, 1, 1)
@@ -100,10 +96,17 @@ class FFSTierCS100:
     TARGET_W = 320
     M2_IN_KEYS = ("feat_l4", "feat_l8", "feat_l16", "feat_l32", "feat_r4")
 
-    def __init__(self, model_dir: str = "/root/ffs_hbm/tierC", iters: int = 8) -> None:
+    def __init__(
+        self,
+        model_dir: str = "/root/ffs_tierC_deploy/models",
+        iters: int = 8,
+        backend: str = "auto",
+    ) -> None:
         self.model_dir = Path(model_dir)
         self.iters = int(iters)
         self.load_timings_ms: Dict[str, float] = {}
+        self._zc_lib = None
+        self._zc_handle = None
 
         paths = {
             "m1": self.model_dir / "s100_TierC_M1_featurenet_TrackB_4D.hbm",
@@ -111,25 +114,97 @@ class FFSTierCS100:
             "m3": self.model_dir / "s100_TierC_M3_refine_E2_step_TrackB_4D.hbm",
             "m4": self.model_dir / "s100_TierC_M4_upsample_TrackB_4D.hbm",
         }
-        for k, p in paths.items():
+        for p in paths.values():
             if not p.exists():
                 raise FileNotFoundError(f"Missing Tier C HBM model: {p}")
 
+        so_path = Path(__file__).resolve().parent / "libffs_tierC_zc.so"
+        if backend == "auto":
+            backend = "cpp" if so_path.exists() else "python"
+        self.backend = backend
+
+        if self.backend == "cpp":
+            if not so_path.exists():
+                raise FileNotFoundError(f"Missing zero-copy library: {so_path}. Run build_zerocopy.sh first.")
+            self._init_cpp(so_path, paths)
+        elif self.backend == "python":
+            self._init_python(paths)
+        else:
+            raise ValueError(f"Unsupported backend: {backend!r} (choose 'auto', 'cpp', or 'python')")
+
+    def _init_cpp(self, so_path: Path, paths: Dict[str, Path]) -> None:
+        lib = ctypes.CDLL(str(so_path))
+        lib.ffs_zc_create.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.ffs_zc_create.restype = ctypes.c_void_p
+
+        lib.ffs_zc_infer_bgr.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.ffs_zc_infer_bgr.restype = ctypes.c_int
+
+        lib.ffs_zc_infer_norm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        lib.ffs_zc_infer_norm.restype = ctypes.c_int
+
+        lib.ffs_zc_destroy.argtypes = [ctypes.c_void_p]
+        lib.ffs_zc_destroy.restype = None
+
+        lt = (ctypes.c_double * 3)()
+        handle = lib.ffs_zc_create(
+            str(paths["m1"]).encode("utf-8"),
+            str(paths["m2"]).encode("utf-8"),
+            str(paths["m3"]).encode("utf-8"),
+            str(paths["m4"]).encode("utf-8"),
+            self.iters,
+            lt,
+        )
+        if not handle:
+            raise RuntimeError("ffs_zc_create() failed to initialize zero-copy C++ BPU engine.")
+        self._zc_lib = lib
+        self._zc_handle = handle
+        self.load_timings_ms = {
+            "load_models_ms": round(float(lt[0]), 2),
+            "alloc_mem_ms": round(float(lt[1]), 2),
+            "total_load_ms": round(float(lt[2]), 2),
+        }
+
+    def _init_python(self, paths: Dict[str, Path]) -> None:
+        from hbm_runtime import HB_HBMRuntime
+
         t_all = time.perf_counter()
-        self.m1, self.m1_name = self._load_one("M1", paths["m1"])
-        self.m2, self.m2_name = self._load_one("M2", paths["m2"])
-        self.m3, self.m3_name = self._load_one("M3", paths["m3"])
-        self.m4, self.m4_name = self._load_one("M4", paths["m4"])
+        self.m1, self.m1_name = self._load_one_py(HB_HBMRuntime, "M1", paths["m1"])
+        self.m2, self.m2_name = self._load_one_py(HB_HBMRuntime, "M2", paths["m2"])
+        self.m3, self.m3_name = self._load_one_py(HB_HBMRuntime, "M3", paths["m3"])
+        self.m4, self.m4_name = self._load_one_py(HB_HBMRuntime, "M4", paths["m4"])
         self.load_timings_ms["total_load_ms"] = round((time.perf_counter() - t_all) * 1000.0, 2)
 
-    def _load_one(self, tag: str, path: Path) -> Tuple[HB_HBMRuntime, str]:
+    def _load_one_py(self, cls, tag: str, path: Path):
         t0 = time.perf_counter()
-        rt = HB_HBMRuntime(str(path))
+        rt = cls(str(path))
         self.load_timings_ms[f"{tag}_load_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
         return rt, rt.model_names[0]
 
+    def close(self) -> None:
+        if self._zc_lib is not None and self._zc_handle is not None:
+            self._zc_lib.ffs_zc_destroy(self._zc_handle)
+            self._zc_handle = None
+
+    def __del__(self) -> None:
+        self.close()
+
     def preprocess(self, left_bgr: np.ndarray, right_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Resize BGR images to 320x256, convert to RGB, ImageNet-normalize to contiguous NCHW float32."""
         l_rs = cv2.resize(left_bgr, (self.TARGET_W, self.TARGET_H), interpolation=cv2.INTER_LINEAR)
         r_rs = cv2.resize(right_bgr, (self.TARGET_W, self.TARGET_H), interpolation=cv2.INTER_LINEAR)
         l_rgb = cv2.cvtColor(l_rs, cv2.COLOR_BGR2RGB).transpose(2, 0, 1)[None, ...].astype(np.float32)
@@ -139,9 +214,23 @@ class FFSTierCS100:
         return l_norm, r_norm
 
     def infer_norm(self, left_norm: np.ndarray, right_norm: np.ndarray) -> Tuple[np.ndarray, Dict[str, float]]:
-        """Run chained M1 -> M2 -> K*xM3 -> M4 on BPU. Returns (disp_256x320, timings_ms)."""
-        t_start = time.perf_counter()
+        if self.backend == "cpp":
+            l_c = np.ascontiguousarray(left_norm, dtype=np.float32)
+            r_c = np.ascontiguousarray(right_norm, dtype=np.float32)
+            disp_out = np.empty((self.TARGET_H, self.TARGET_W), dtype=np.float32)
+            tm = (ctypes.c_double * 7)()
+            ret = self._zc_lib.ffs_zc_infer_norm(
+                self._zc_handle,
+                l_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                r_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                disp_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                tm,
+            )
+            if ret != 0:
+                raise RuntimeError(f"ffs_zc_infer_norm failed with code {ret}")
+            return disp_out, self._pack_cpp_timings(tm)
 
+        t_start = time.perf_counter()
         t0 = time.perf_counter()
         o_m1 = self.m1.run({"left_image": left_norm, "right_image": right_norm})[self.m1_name]
         t_m1 = (time.perf_counter() - t0) * 1000.0
@@ -177,8 +266,7 @@ class FFSTierCS100:
 
         bpu_e2e_ms = (time.perf_counter() - t_start) * 1000.0
         disp_2d = np.squeeze(o_m4["disparity"], axis=(0, 1)).astype(np.float32)
-
-        timings = {
+        return disp_2d, {
             "M1_ms": t_m1,
             "M2_ms": t_m2,
             "M3_total_ms": t_m3_total,
@@ -187,7 +275,20 @@ class FFSTierCS100:
             "bpu_e2e_ms": bpu_e2e_ms,
             "bpu_fps": 1000.0 / max(bpu_e2e_ms, 1e-6),
         }
-        return disp_2d, timings
+
+    def _pack_cpp_timings(self, tm) -> Dict[str, float]:
+        bpu_ms = float(tm[5])
+        return {
+            "cpp_norm_ms": float(tm[0]),
+            "M1_ms": float(tm[1]),
+            "M2_ms": float(tm[2]),
+            "M3_total_ms": float(tm[3]),
+            "M3_step_ms": float(tm[3]) / max(self.iters, 1),
+            "M4_ms": float(tm[4]),
+            "bpu_e2e_ms": bpu_ms,
+            "bpu_fps": 1000.0 / max(bpu_ms, 1e-6),
+            "cpp_total_ms": float(tm[6]),
+        }
 
     def infer_images(
         self,
@@ -195,19 +296,38 @@ class FFSTierCS100:
         right_bgr: np.ndarray,
         restore_orig_size: bool = True,
     ) -> Tuple[np.ndarray, np.ndarray, Dict[str, float]]:
-        """
-        Full image-to-disparity inference.
-        Returns (disp_out, disp_256x320, timings_ms).
-        When restore_orig_size=True, rescales disparity map to original (H, W) and scales values by orig_W / 320.
-        """
         orig_h, orig_w = left_bgr.shape[:2]
         t_total = time.perf_counter()
 
-        t0 = time.perf_counter()
-        l_norm, r_norm = self.preprocess(left_bgr, right_bgr)
-        pre_ms = (time.perf_counter() - t0) * 1000.0
+        if self.backend == "cpp":
+            t0 = time.perf_counter()
+            if orig_h != self.TARGET_H or orig_w != self.TARGET_W:
+                l_rs = cv2.resize(left_bgr, (self.TARGET_W, self.TARGET_H), interpolation=cv2.INTER_LINEAR)
+                r_rs = cv2.resize(right_bgr, (self.TARGET_W, self.TARGET_H), interpolation=cv2.INTER_LINEAR)
+            else:
+                l_rs, r_rs = left_bgr, right_bgr
+            l_rs = np.ascontiguousarray(l_rs, dtype=np.uint8)
+            r_rs = np.ascontiguousarray(r_rs, dtype=np.uint8)
+            resize_ms = (time.perf_counter() - t0) * 1000.0
 
-        disp_low, timings = self.infer_norm(l_norm, r_norm)
+            disp_low = np.empty((self.TARGET_H, self.TARGET_W), dtype=np.float32)
+            tm = (ctypes.c_double * 7)()
+            ret = self._zc_lib.ffs_zc_infer_bgr(
+                self._zc_handle,
+                l_rs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                r_rs.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                disp_low.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                tm,
+            )
+            if ret != 0:
+                raise RuntimeError(f"ffs_zc_infer_bgr failed with code {ret}")
+            timings = self._pack_cpp_timings(tm)
+            pre_ms = resize_ms + timings["cpp_norm_ms"]
+        else:
+            t0 = time.perf_counter()
+            l_norm, r_norm = self.preprocess(left_bgr, right_bgr)
+            pre_ms = (time.perf_counter() - t0) * 1000.0
+            disp_low, timings = self.infer_norm(l_norm, r_norm)
 
         t0 = time.perf_counter()
         if restore_orig_size and (orig_h != self.TARGET_H or orig_w != self.TARGET_W):
@@ -233,8 +353,8 @@ def eval_and_save_pair(
     out_dir: Path,
     gt_path: Optional[Path] = None,
     mask_path: Optional[Path] = None,
-    warmup: int = 3,
-    repeat: int = 20,
+    warmup: int = 5,
+    repeat: int = 30,
 ) -> Dict:
     left_bgr = cv2.imread(str(left_path), cv2.IMREAD_COLOR)
     right_bgr = cv2.imread(str(right_path), cv2.IMREAD_COLOR)
@@ -258,7 +378,6 @@ def eval_and_save_pair(
     out_dir.mkdir(parents=True, exist_ok=True)
     np.save(str(out_dir / f"{name}_disp_256x320.npy"), disp_low)
 
-    # Save side-by-side preview (at 256x320 for compact inspection)
     left_small = cv2.resize(left_bgr, (engine.TARGET_W, engine.TARGET_H), interpolation=cv2.INTER_LINEAR)
     disp_vis = colorize_disparity(disp_low)
     side_by_side = np.concatenate([left_small, disp_vis], axis=1)
@@ -289,7 +408,8 @@ def eval_and_save_pair(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="RDK S100 Tier C Fast-FoundationStereo BPU Runtime")
-    ap.add_argument("--model-dir", default="/root/ffs_hbm/tierC", help="Directory containing 4 Tier C .hbm models")
+    ap.add_argument("--model-dir", default="/root/ffs_tierC_deploy/models", help="Directory containing 4 Tier C .hbm models")
+    ap.add_argument("--backend", default="auto", choices=["auto", "cpp", "python"], help="Inference backend")
     ap.add_argument("--iters", type=int, default=8, help="Number of M3 refinement iterations (Tier C default: 8)")
     ap.add_argument("--left", type=str, default=None, help="Left image path (single-pair mode)")
     ap.add_argument("--right", type=str, default=None, help="Right image path (single-pair mode)")
@@ -301,62 +421,65 @@ def main() -> None:
     ap.add_argument("--repeat", type=int, default=30, help="Timed runs per pair")
     args = ap.parse_args()
 
-    print(f"[Tier C Deploy] Loading 4 .hbm models from {args.model_dir} (K*={args.iters})...")
-    engine = FFSTierCS100(model_dir=args.model_dir, iters=args.iters)
-    print(f"[Tier C Deploy] Models loaded into BPU DDR: {engine.load_timings_ms}")
+    engine = FFSTierCS100(model_dir=args.model_dir, iters=args.iters, backend=args.backend)
+    print(f"[Tier C Deploy] Backend={engine.backend} | K*={args.iters} | Load={engine.load_timings_ms}")
 
     out_dir = Path(args.out)
     results: List[Dict] = []
 
-    if args.left and args.right:
-        rec = eval_and_save_pair(
-            engine,
-            name=Path(args.left).stem,
-            left_path=Path(args.left),
-            right_path=Path(args.right),
-            out_dir=out_dir,
-            gt_path=Path(args.gt) if args.gt else None,
-            mask_path=Path(args.mask) if args.mask else None,
-            warmup=args.warmup,
-            repeat=args.repeat,
-        )
-        results.append(rec)
-    elif args.sample_dir:
-        sroot = Path(args.sample_dir)
-        for sub in sorted(p for p in sroot.iterdir() if p.is_dir()):
-            lp, rp = sub / "im0.png", sub / "im1.png"
-            if not (lp.exists() and rp.exists()):
-                continue
-            gt_p = sub / "disp0GT.pfm"
-            mask_p = sub / "mask0nocc.png"
+    try:
+        if args.left and args.right:
             rec = eval_and_save_pair(
                 engine,
-                name=sub.name,
-                left_path=lp,
-                right_path=rp,
+                name=Path(args.left).stem,
+                left_path=Path(args.left),
+                right_path=Path(args.right),
                 out_dir=out_dir,
-                gt_path=gt_p if gt_p.exists() else None,
-                mask_path=mask_p if mask_p.exists() else None,
+                gt_path=Path(args.gt) if args.gt else None,
+                mask_path=Path(args.mask) if args.mask else None,
                 warmup=args.warmup,
                 repeat=args.repeat,
             )
             results.append(rec)
-            tm = rec["timings"]
-            m_str = ""
-            if "metrics_nocc" in rec:
-                mn = rec["metrics_nocc"]
-                m_str = f" | nocc EPE={mn['EPE']:.2f}px BP-2={mn['BP-2']:.2f}% D1={mn['D1']:.2f}%"
-            print(
-                f"  [{sub.name:12s}] BPU={tm['bpu_e2e_ms']:6.2f}ms ({tm['bpu_fps']:5.2f} FPS) "
-                f"| Total={tm['total_e2e_ms']:6.2f}ms ({tm['total_fps']:5.2f} FPS) "
-                f"[M1={tm['M1_ms']:.2f} M2={tm['M2_ms']:.2f} 8xM3={tm['M3_total_ms']:.2f} M4={tm['M4_ms']:.2f} Pre={tm['preproc_ms']:.2f}]"
-                f"{m_str}"
-            )
-    else:
-        raise SystemExit("Please specify either --left & --right, or --sample-dir.")
+        elif args.sample_dir:
+            sroot = Path(args.sample_dir)
+            for sub in sorted(p for p in sroot.iterdir() if p.is_dir()):
+                lp, rp = sub / "im0.png", sub / "im1.png"
+                if not (lp.exists() and rp.exists()):
+                    continue
+                gt_p = sub / "disp0GT.pfm"
+                mask_p = sub / "mask0nocc.png"
+                rec = eval_and_save_pair(
+                    engine,
+                    name=sub.name,
+                    left_path=lp,
+                    right_path=rp,
+                    out_dir=out_dir,
+                    gt_path=gt_p if gt_p.exists() else None,
+                    mask_path=mask_p if mask_p.exists() else None,
+                    warmup=args.warmup,
+                    repeat=args.repeat,
+                )
+                results.append(rec)
+                tm = rec["timings"]
+                m_str = ""
+                if "metrics_nocc" in rec:
+                    mn = rec["metrics_nocc"]
+                    m_str = f" | nocc EPE={mn['EPE']:.2f}px BP-2={mn['BP-2']:.2f}% D1={mn['D1']:.2f}%"
+                print(
+                    f"  [{sub.name:12s}] BPU={tm['bpu_e2e_ms']:6.2f}ms ({tm['bpu_fps']:5.2f} FPS) "
+                    f"| Total={tm['total_e2e_ms']:6.2f}ms ({tm['total_fps']:5.2f} FPS) "
+                    f"[M1={tm['M1_ms']:.2f} M2={tm['M2_ms']:.2f} 8xM3={tm['M3_total_ms']:.2f} M4={tm['M4_ms']:.2f} Pre={tm['preproc_ms']:.2f}]"
+                    f"{m_str}"
+                )
+        else:
+            raise SystemExit("Please specify either --left & --right, or --sample-dir.")
+    finally:
+        engine.close()
 
     summary = {
         "tier": "Tier C (256x320)",
+        "backend": engine.backend,
         "iters": args.iters,
         "model_dir": str(args.model_dir),
         "load_timings_ms": engine.load_timings_ms,
@@ -371,10 +494,12 @@ def main() -> None:
         summary["mean_total_fps"] = round(1000.0 / summary["mean_total_e2e_ms"], 2)
 
     out_dir.mkdir(parents=True, exist_ok=True)
+    out_json = out_dir / f"tierC_e2e_results_{engine.backend}.json"
+    out_json.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     (out_dir / "tierC_e2e_results.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
     print(
-        f"\n[Tier C Deploy] DONE! Mean BPU E2E = {summary.get('mean_bpu_e2e_ms')} ms ({summary.get('mean_bpu_fps')} FPS), "
-        f"Mean Total E2E (incl. OpenCV pre/post) = {summary.get('mean_total_e2e_ms')} ms ({summary.get('mean_total_fps')} FPS)"
+        f"\n[Tier C Deploy] DONE ({engine.backend})! Mean BPU E2E = {summary.get('mean_bpu_e2e_ms')} ms ({summary.get('mean_bpu_fps')} FPS), "
+        f"Mean Total E2E (incl. resize+norm+post) = {summary.get('mean_total_e2e_ms')} ms ({summary.get('mean_total_fps')} FPS)"
     )
     print(f"[Tier C Deploy] Outputs saved to: {out_dir}")
 
