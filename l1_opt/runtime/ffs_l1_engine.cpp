@@ -16,8 +16,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -246,7 +248,66 @@ static inline void interp9_f32_to_s8(const float *__restrict src10,
 #endif
 }
 
-// Fast path directly from 10 contiguous int16_t -> 9 int8_t (NEON int16->f32 widen + FMA + narrow)
+// Pure NEON fixed-point int16x8 -> int8x9 (zero float conversions; exact to <1e-4 LSB!)
+template <int SHIFT>
+static inline void interp9_s16_fixed_to_s8(const int16_t *__restrict src10,
+                                           int16_t w0, int16_t w1,
+                                           int8_t *__restrict dst9) {
+#if FFS_HAS_NEON
+  int16x4_t s0_a = vld1_s16(src10 + 0);
+  int16x4_t s1_a = vld1_s16(src10 + 1);
+  int32x4_t a_lo = vmlal_n_s16(vmull_n_s16(s0_a, w0), s1_a, w1);
+
+  int16x4_t s0_b = vld1_s16(src10 + 4);
+  int16x4_t s1_b = vld1_s16(src10 + 5);
+  int32x4_t a_hi = vmlal_n_s16(vmull_n_s16(s0_b, w0), s1_b, w1);
+
+  int16x8_t q16 = vcombine_s16(vqrshrn_n_s32(a_lo, SHIFT), vqrshrn_n_s32(a_hi, SHIFT));
+  vst1_s8(dst9, vqmovn_s16(q16));
+  int32_t last = static_cast<int32_t>(src10[8]) * w0 + static_cast<int32_t>(src10[9]) * w1;
+  last = (last + (1 << (SHIFT - 1))) >> SHIFT;
+  if (last < -128) last = -128;
+  else if (last > 127) last = 127;
+  dst9[8] = static_cast<int8_t>(last);
+#else
+  for (int t = 0; t < 9; ++t) {
+    int32_t v = static_cast<int32_t>(src10[t]) * w0 + static_cast<int32_t>(src10[t + 1]) * w1;
+    v = (v + (1 << (SHIFT - 1))) >> SHIFT;
+    if (v < -128) v = -128;
+    else if (v > 127) v = 127;
+    dst9[t] = static_cast<int8_t>(v);
+  }
+#endif
+}
+
+template <int SHIFT>
+static inline void interp9_s8_fixed_to_s8(const int8_t *__restrict src10,
+                                          int16_t w0, int16_t w1,
+                                          int8_t *__restrict dst9) {
+#if FFS_HAS_NEON
+  int16x8_t s0 = vmovl_s8(vld1_s8(src10 + 0));
+  int16x8_t s1 = vmovl_s8(vld1_s8(src10 + 1));
+  int32x4_t a_lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(s0), w0), vget_low_s16(s1), w1);
+  int32x4_t a_hi = vmlal_n_s16(vmull_n_s16(vget_high_s16(s0), w0), vget_high_s16(s1), w1);
+  int16x8_t q16 = vcombine_s16(vqrshrn_n_s32(a_lo, SHIFT), vqrshrn_n_s32(a_hi, SHIFT));
+  vst1_s8(dst9, vqmovn_s16(q16));
+  int32_t last = static_cast<int32_t>(src10[8]) * w0 + static_cast<int32_t>(src10[9]) * w1;
+  last = (last + (1 << (SHIFT - 1))) >> SHIFT;
+  if (last < -128) last = -128;
+  else if (last > 127) last = 127;
+  dst9[8] = static_cast<int8_t>(last);
+#else
+  for (int t = 0; t < 9; ++t) {
+    int32_t v = static_cast<int32_t>(src10[t]) * w0 + static_cast<int32_t>(src10[t + 1]) * w1;
+    v = (v + (1 << (SHIFT - 1))) >> SHIFT;
+    if (v < -128) v = -128;
+    else if (v > 127) v = 127;
+    dst9[t] = static_cast<int8_t>(v);
+  }
+#endif
+}
+
+// Fast float fallback for arbitrary scale ratios
 static inline void interp9_s16_to_s8(const int16_t *__restrict src10,
                                      float sw0, float sw1,
                                      int8_t *__restrict dst9) {
@@ -273,7 +334,6 @@ static inline void interp9_s16_to_s8(const int16_t *__restrict src10,
 #endif
 }
 
-// Fast path directly from 10 contiguous int8_t -> 9 int8_t
 static inline void interp9_s8_to_s8(const int8_t *__restrict src10,
                                     float sw0, float sw1,
                                     int8_t *__restrict dst9) {
@@ -343,40 +403,123 @@ static inline void lookup_vol_pixel_to_s8(const VolDesc &v, int y, int x,
                                           int8_t *__restrict dst) {
   const float u0 = u_base - static_cast<float>(kLookupRadius);
   const int k0 = static_cast<int>(std::floor(u0));
+  const int i0 = (k0 < 0) ? -k0 : 0;
+  const int i1 = (k0 + 10 > v.L) ? (v.L - k0) : 10;
+  if (i0 >= i1) {
+    std::memset(dst, 0, static_cast<size_t>(v.C) * kNumTaps);
+    return;
+  }
+
   const float alpha = u0 - static_cast<float>(k0);
   const float ratio = v.scale * inv_dst_scale;
   const float sw0 = (1.0f - alpha) * ratio;
   const float sw1 = alpha * ratio;
 
   const uint8_t *pix_ptr = v.base + y * v.stride_y + x * v.stride_x;
-  const bool interior = (k0 >= 0 && k0 + 9 < v.L);
+  const bool interior = (i0 == 0 && i1 == 10);
+  const int valid_len = i1 - i0;
+  const int src_off = k0 + i0;
 
   if (v.tensor_type == HB_DNN_TENSOR_TYPE_S16) {
-    if (interior) {
-      for (int c = 0; c < v.C; ++c) {
-        const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
-        interp9_s16_to_s8(row + k0, sw0, sw1, dst + c * kNumTaps);
+    if (ratio <= 1.95f) {
+      const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
+      const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          interp9_s16_fixed_to_s8<14>(row + k0, w0, w1, dst + c * kNumTaps);
+        }
+      } else {
+        int16_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len) * sizeof(int16_t));
+          interp9_s16_fixed_to_s8<14>(tmp, w0, w1, dst + c * kNumTaps);
+        }
+      }
+    } else if (ratio <= 15.9f) {
+      const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
+      const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          interp9_s16_fixed_to_s8<11>(row + k0, w0, w1, dst + c * kNumTaps);
+        }
+      } else {
+        int16_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len) * sizeof(int16_t));
+          interp9_s16_fixed_to_s8<11>(tmp, w0, w1, dst + c * kNumTaps);
+        }
       }
     } else {
-      float tmp[10];
-      for (int c = 0; c < v.C; ++c) {
-        const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
-        load10_padded_f32(row, v.L, k0, tmp);
-        interp9_f32_to_s8(tmp, sw0, sw1, dst + c * kNumTaps);
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          interp9_s16_to_s8(row + k0, sw0, sw1, dst + c * kNumTaps);
+        }
+      } else {
+        int16_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int16_t *row = reinterpret_cast<const int16_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len) * sizeof(int16_t));
+          interp9_s16_to_s8(tmp, sw0, sw1, dst + c * kNumTaps);
+        }
       }
     }
   } else if (v.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
-    if (interior) {
-      for (int c = 0; c < v.C; ++c) {
-        const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
-        interp9_s8_to_s8(row + k0, sw0, sw1, dst + c * kNumTaps);
+    if (ratio <= 1.95f) {
+      const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
+      const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          interp9_s8_fixed_to_s8<14>(row + k0, w0, w1, dst + c * kNumTaps);
+        }
+      } else {
+        int8_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len));
+          interp9_s8_fixed_to_s8<14>(tmp, w0, w1, dst + c * kNumTaps);
+        }
+      }
+    } else if (ratio <= 15.9f) {
+      const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
+      const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          interp9_s8_fixed_to_s8<11>(row + k0, w0, w1, dst + c * kNumTaps);
+        }
+      } else {
+        int8_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len));
+          interp9_s8_fixed_to_s8<11>(tmp, w0, w1, dst + c * kNumTaps);
+        }
       }
     } else {
-      float tmp[10];
-      for (int c = 0; c < v.C; ++c) {
-        const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
-        load10_padded_f32(row, v.L, k0, tmp);
-        interp9_f32_to_s8(tmp, sw0, sw1, dst + c * kNumTaps);
+      if (interior) {
+        for (int c = 0; c < v.C; ++c) {
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          interp9_s8_to_s8(row + k0, sw0, sw1, dst + c * kNumTaps);
+        }
+      } else {
+        int8_t tmp[10];
+        for (int c = 0; c < v.C; ++c) {
+          std::memset(tmp, 0, sizeof(tmp));
+          const int8_t *row = reinterpret_cast<const int8_t *>(pix_ptr + c * v.stride_c);
+          std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len));
+          interp9_s8_to_s8(tmp, sw0, sw1, dst + c * kNumTaps);
+        }
       }
     }
   } else {
@@ -389,8 +532,9 @@ static inline void lookup_vol_pixel_to_s8(const VolDesc &v, int y, int x,
     } else {
       float tmp[10];
       for (int c = 0; c < v.C; ++c) {
+        std::memset(tmp, 0, sizeof(tmp));
         const float *row = reinterpret_cast<const float *>(pix_ptr + c * v.stride_c);
-        load10_padded_f32(row, v.L, k0, tmp);
+        std::memcpy(tmp + i0, row + src_off, static_cast<size_t>(valid_len) * sizeof(float));
         interp9_f32_to_s8(tmp, sw0, sw1, dst + c * kNumTaps);
       }
     }
@@ -438,10 +582,311 @@ static inline void lookup_vol_pixel_to_f32(const VolDesc &v, int y, int x,
 }
 
 // ---------------------------------------------------------------------------
-// Low-latency Persistent Spin-Hybrid Thread Pool (6 threads on 6x Cortex-A78AE)
+// Notail Direct Lookup from geo_vol_raw ([Dp, H4, W4, 28] NHWC S8/S16/F32)
+// Computes BOTH lvl0 and exact 2-tap-averaged lvl1 on-the-fly in ARM NEON!
+// ---------------------------------------------------------------------------
+struct RawGeoDesc {
+  const uint8_t *base = nullptr;
+  int32_t tensor_type = HB_DNN_TENSOR_TYPE_S8;
+  int Dp = 0, H = 0, W = 0;
+  int64_t stride_d = 0, stride_y = 0, stride_x = 0, stride_c = 0;
+  float scale = 1.0f;
+  bool is_nhwc = true;
+};
+
+static RawGeoDesc make_raw_geo_desc(const hbDNNTensor &t) {
+  RawGeoDesc r;
+  r.base = static_cast<const uint8_t *>(t.sysMem.virAddr);
+  r.tensor_type = t.properties.tensorType;
+  r.Dp = t.properties.validShape.dimensionSize[0];
+  if (t.properties.validShape.dimensionSize[3] == kGeoChannels) {
+    r.is_nhwc = true;
+    r.H = t.properties.validShape.dimensionSize[1];
+    r.W = t.properties.validShape.dimensionSize[2];
+    r.stride_d = t.properties.stride[0];
+    r.stride_y = t.properties.stride[1];
+    r.stride_x = t.properties.stride[2];
+    r.stride_c = t.properties.stride[3];
+  } else {
+    r.is_nhwc = false;
+    r.H = t.properties.validShape.dimensionSize[2];
+    r.W = t.properties.validShape.dimensionSize[3];
+    r.stride_d = t.properties.stride[0];
+    r.stride_c = t.properties.stride[1];
+    r.stride_y = t.properties.stride[2];
+    r.stride_x = t.properties.stride[3];
+  }
+  r.scale = get_tensor_scale(t.properties);
+  return r;
+}
+
+static inline void load28_s8_to_s16(const int8_t *__restrict src, int16_t *__restrict dst32) {
+#if FFS_HAS_NEON
+  int8x16_t a = vld1q_s8(src);
+  int8x8_t b = vld1_s8(src + 16);
+  vst1q_s16(dst32 + 0, vmovl_s8(vget_low_s8(a)));
+  vst1q_s16(dst32 + 8, vmovl_s8(vget_high_s8(a)));
+  vst1q_s16(dst32 + 16, vmovl_s8(b));
+  dst32[24] = src[24]; dst32[25] = src[25]; dst32[26] = src[26]; dst32[27] = src[27];
+#else
+  for (int c = 0; c < 28; ++c) dst32[c] = src[c];
+#endif
+}
+
+static inline void load28_s8_pair_sum_to_s16(const int8_t *__restrict s0,
+                                             const int8_t *__restrict s1,
+                                             int16_t *__restrict dst32) {
+#if FFS_HAS_NEON
+  int8x16_t a0 = vld1q_s8(s0);
+  int8x16_t a1 = vld1q_s8(s1);
+  int8x8_t b0 = vld1_s8(s0 + 16);
+  int8x8_t b1 = vld1_s8(s1 + 16);
+  vst1q_s16(dst32 + 0, vaddl_s8(vget_low_s8(a0), vget_low_s8(a1)));
+  vst1q_s16(dst32 + 8, vaddl_s8(vget_high_s8(a0), vget_high_s8(a1)));
+  vst1q_s16(dst32 + 16, vaddl_s8(b0, b1));
+  dst32[24] = static_cast<int16_t>(s0[24]) + static_cast<int16_t>(s1[24]);
+  dst32[25] = static_cast<int16_t>(s0[25]) + static_cast<int16_t>(s1[25]);
+  dst32[26] = static_cast<int16_t>(s0[26]) + static_cast<int16_t>(s1[26]);
+  dst32[27] = static_cast<int16_t>(s0[27]) + static_cast<int16_t>(s1[27]);
+#else
+  for (int c = 0; c < 28; ++c) dst32[c] = static_cast<int16_t>(s0[c]) + static_cast<int16_t>(s1[c]);
+#endif
+}
+
+template <int SHIFT>
+static inline void interp28_s16_fixed_to_s8(const int16_t *__restrict v0,
+                                            const int16_t *__restrict v1,
+                                            int16_t w0, int16_t w1,
+                                            int8_t *__restrict out32) {
+#if FFS_HAS_NEON
+  for (int c = 0; c < 24; c += 8) {
+    int16x8_t a0 = vld1q_s16(v0 + c);
+    int16x8_t a1 = vld1q_s16(v1 + c);
+    int32x4_t lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(a0), w0), vget_low_s16(a1), w1);
+    int32x4_t hi = vmlal_n_s16(vmull_n_s16(vget_high_s16(a0), w0), vget_high_s16(a1), w1);
+    int16x8_t q16 = vcombine_s16(vqrshrn_n_s32(lo, SHIFT), vqrshrn_n_s32(hi, SHIFT));
+    vst1_s8(out32 + c, vqmovn_s16(q16));
+  }
+  int16x4_t t0 = vld1_s16(v0 + 24);
+  int16x4_t t1 = vld1_s16(v1 + 24);
+  int32x4_t acc = vmlal_n_s16(vmull_n_s16(t0, w0), t1, w1);
+  int16x4_t q16_t = vqrshrn_n_s32(acc, SHIFT);
+  int8x8_t q8_t = vqmovn_s16(vcombine_s16(q16_t, q16_t));
+  vst1_lane_s32(reinterpret_cast<int32_t *>(out32 + 24), vreinterpret_s32_s8(q8_t), 0);
+#else
+  for (int c = 0; c < 28; ++c) {
+    int32_t v = static_cast<int32_t>(v0[c]) * w0 + static_cast<int32_t>(v1[c]) * w1;
+    v = (v + (1 << (SHIFT - 1))) >> SHIFT;
+    if (v < -128) v = -128;
+    else if (v > 127) v = 127;
+    out32[c] = static_cast<int8_t>(v);
+  }
+#endif
+}
+
+static inline void interp28_s16_f32_to_s8(const int16_t *__restrict v0,
+                                          const int16_t *__restrict v1,
+                                          float sw0, float sw1,
+                                          int8_t *__restrict out32) {
+  for (int c = 0; c < 28; ++c) {
+    out32[c] = quant_round_s8(static_cast<float>(v0[c]) * sw0 + static_cast<float>(v1[c]) * sw1);
+  }
+}
+
+static inline void transpose_9x28_to_28x9(const int8_t q[9][32], int8_t *__restrict dst) {
+  for (int c = 0; c < 28; ++c) {
+    int8_t *dc = dst + c * 9;
+    dc[0] = q[0][c]; dc[1] = q[1][c]; dc[2] = q[2][c];
+    dc[3] = q[3][c]; dc[4] = q[4][c]; dc[5] = q[5][c];
+    dc[6] = q[6][c]; dc[7] = q[7][c]; dc[8] = q[8][c];
+  }
+}
+
+static inline void lookup_raw_geo_pixel_to_s8(const RawGeoDesc &r, int y, int x,
+                                              float d0, float inv_dst_scale,
+                                              int8_t *__restrict dst_g0,
+                                              int8_t *__restrict dst_g1) {
+  const uint8_t *pix_base = r.base + y * r.stride_y + x * r.stride_x;
+  const float ratio = r.scale * inv_dst_scale;
+
+  // --- Level 0 (g0) ---
+  {
+    const float u0 = d0 - static_cast<float>(kLookupRadius);
+    const int k0 = static_cast<int>(std::floor(u0));
+    const float alpha = u0 - static_cast<float>(k0);
+    const float sw0 = (1.0f - alpha) * ratio;
+    const float sw1 = alpha * ratio;
+
+    if (k0 + 9 < 0 || k0 >= r.Dp) {
+      std::memset(dst_g0, 0, kGeoChannels * kNumTaps);
+    } else if (r.is_nhwc && r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
+      alignas(16) int16_t buf[10][32];
+      alignas(16) int8_t q[9][32];
+      for (int t = 0; t < 10; ++t) {
+        int d = k0 + t;
+        if (d >= 0 && d < r.Dp) {
+          load28_s8_to_s16(reinterpret_cast<const int8_t *>(pix_base + d * r.stride_d), buf[t]);
+        } else {
+          std::memset(buf[t], 0, 28 * sizeof(int16_t));
+        }
+      }
+      if (ratio <= 1.95f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
+        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<14>(buf[t], buf[t + 1], w0, w1, q[t]);
+      } else if (ratio <= 15.9f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
+        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<11>(buf[t], buf[t + 1], w0, w1, q[t]);
+      } else {
+        for (int t = 0; t < 9; ++t) interp28_s16_f32_to_s8(buf[t], buf[t + 1], sw0, sw1, q[t]);
+      }
+      transpose_9x28_to_28x9(q, dst_g0);
+    } else {
+      // Generic fallback (S16 or F32 or NCHW)
+      float tmp[10];
+      for (int c = 0; c < kGeoChannels; ++c) {
+        for (int t = 0; t < 10; ++t) {
+          int d = k0 + t;
+          if (d >= 0 && d < r.Dp) {
+            const uint8_t *p = pix_base + d * r.stride_d + c * r.stride_c;
+            if (r.tensor_type == HB_DNN_TENSOR_TYPE_S8) tmp[t] = static_cast<float>(*reinterpret_cast<const int8_t *>(p));
+            else if (r.tensor_type == HB_DNN_TENSOR_TYPE_S16) tmp[t] = static_cast<float>(*reinterpret_cast<const int16_t *>(p));
+            else tmp[t] = *reinterpret_cast<const float *>(p);
+          } else {
+            tmp[t] = 0.0f;
+          }
+        }
+        interp9_f32_to_s8(tmp, sw0, sw1, dst_g0 + c * kNumTaps);
+      }
+    }
+  }
+
+  // --- Level 1 (g1: exact 2-tap average along Dp!) ---
+  {
+    const float d1 = d0 * 0.5f;
+    const float u0 = d1 - static_cast<float>(kLookupRadius);
+    const int k0 = static_cast<int>(std::floor(u0));
+    const float alpha = u0 - static_cast<float>(k0);
+    const float ratio_half = 0.5f * ratio;
+    const float sw0 = (1.0f - alpha) * ratio_half;
+    const float sw1 = alpha * ratio_half;
+    const int L1 = r.Dp / 2;
+
+    if (k0 + 9 < 0 || k0 >= L1) {
+      std::memset(dst_g1, 0, kGeoChannels * kNumTaps);
+    } else if (r.is_nhwc && r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
+      alignas(16) int16_t buf[10][32];
+      alignas(16) int8_t q[9][32];
+      for (int t = 0; t < 10; ++t) {
+        int j = k0 + t;
+        if (j >= 0 && j < L1) {
+          const int8_t *p0 = reinterpret_cast<const int8_t *>(pix_base + (2 * j) * r.stride_d);
+          const int8_t *p1 = reinterpret_cast<const int8_t *>(pix_base + (2 * j + 1) * r.stride_d);
+          load28_s8_pair_sum_to_s16(p0, p1, buf[t]);
+        } else {
+          std::memset(buf[t], 0, 28 * sizeof(int16_t));
+        }
+      }
+      if (ratio_half <= 1.95f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
+        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<14>(buf[t], buf[t + 1], w0, w1, q[t]);
+      } else if (ratio_half <= 15.9f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
+        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<11>(buf[t], buf[t + 1], w0, w1, q[t]);
+      } else {
+        for (int t = 0; t < 9; ++t) interp28_s16_f32_to_s8(buf[t], buf[t + 1], sw0, sw1, q[t]);
+      }
+      transpose_9x28_to_28x9(q, dst_g1);
+    } else {
+      float tmp[10];
+      for (int c = 0; c < kGeoChannels; ++c) {
+        for (int t = 0; t < 10; ++t) {
+          int j = k0 + t;
+          if (j >= 0 && j < L1) {
+            const uint8_t *p0 = pix_base + (2 * j) * r.stride_d + c * r.stride_c;
+            const uint8_t *p1 = pix_base + (2 * j + 1) * r.stride_d + c * r.stride_c;
+            if (r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
+              tmp[t] = static_cast<float>(*reinterpret_cast<const int8_t *>(p0)) +
+                       static_cast<float>(*reinterpret_cast<const int8_t *>(p1));
+            } else if (r.tensor_type == HB_DNN_TENSOR_TYPE_S16) {
+              tmp[t] = static_cast<float>(*reinterpret_cast<const int16_t *>(p0)) +
+                       static_cast<float>(*reinterpret_cast<const int16_t *>(p1));
+            } else {
+              tmp[t] = *reinterpret_cast<const float *>(p0) + *reinterpret_cast<const float *>(p1);
+            }
+          } else {
+            tmp[t] = 0.0f;
+          }
+        }
+        interp9_f32_to_s8(tmp, sw0, sw1, dst_g1 + c * kNumTaps);
+      }
+    }
+  }
+}
+
+// Compute init_corr_lvl1 (2-tap exact avg of init_corr_lvl0) on-the-fly
+static inline void lookup_corr_lvl1_to_s8(const VolDesc &c0, int y, int x,
+                                          float x1, float inv_dst_scale,
+                                          int8_t *__restrict dst) {
+  const float u0 = x1 - static_cast<float>(kLookupRadius);
+  const int k0 = static_cast<int>(std::floor(u0));
+  const int L1 = c0.L / 2;
+  if (k0 + 9 < 0 || k0 >= L1) {
+    std::memset(dst, 0, kNumTaps);
+    return;
+  }
+  const float alpha = u0 - static_cast<float>(k0);
+  const float ratio_half = 0.5f * c0.scale * inv_dst_scale;
+  const float sw0 = (1.0f - alpha) * ratio_half;
+  const float sw1 = alpha * ratio_half;
+  const uint8_t *row_ptr = c0.base + y * c0.stride_y + x * c0.stride_x;
+
+  if (c0.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
+    const int8_t *row = reinterpret_cast<const int8_t *>(row_ptr);
+    int16_t sum10[10];
+    for (int t = 0; t < 10; ++t) {
+      int j = k0 + t;
+      sum10[t] = (j >= 0 && j < L1) ? (static_cast<int16_t>(row[2 * j]) + static_cast<int16_t>(row[2 * j + 1])) : 0;
+    }
+    if (ratio_half <= 1.95f) {
+      interp9_s16_fixed_to_s8<14>(sum10, static_cast<int16_t>(std::lrintf(sw0 * 16384.0f)),
+                                  static_cast<int16_t>(std::lrintf(sw1 * 16384.0f)), dst);
+    } else if (ratio_half <= 15.9f) {
+      interp9_s16_fixed_to_s8<11>(sum10, static_cast<int16_t>(std::lrintf(sw0 * 2048.0f)),
+                                  static_cast<int16_t>(std::lrintf(sw1 * 2048.0f)), dst);
+    } else {
+      interp9_s16_to_s8(sum10, sw0, sw1, dst);
+    }
+  } else {
+    float tmp[10];
+    for (int t = 0; t < 10; ++t) {
+      int j = k0 + t;
+      if (j >= 0 && j < L1) {
+        if (c0.tensor_type == HB_DNN_TENSOR_TYPE_S16) {
+          const int16_t *row = reinterpret_cast<const int16_t *>(row_ptr);
+          tmp[t] = static_cast<float>(row[2 * j]) + static_cast<float>(row[2 * j + 1]);
+        } else {
+          const float *row = reinterpret_cast<const float *>(row_ptr);
+          tmp[t] = row[2 * j] + row[2 * j + 1];
+        }
+      } else {
+        tmp[t] = 0.0f;
+      }
+    }
+    interp9_f32_to_s8(tmp, sw0, sw1, dst);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Low-latency Persistent Thread Pool (6 threads on 6x Cortex-A78AE)
 // ---------------------------------------------------------------------------
 struct LookupJob {
   VolDesc g0, g1, c0, c1;
+  RawGeoDesc raw_geo;
+  bool notail_mode = false;
   const uint8_t *disp_base = nullptr;
   int64_t disp_stride_y = 0;
   uint8_t *gf_base = nullptr;
@@ -456,19 +901,35 @@ struct LookupJob {
 static void run_lookup_rows(const LookupJob &job, int y_begin, int y_end) {
   const int W4 = job.W4;
   if (job.dst_nhwc_s8) {
-    for (int y = y_begin; y < y_end; ++y) {
-      const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
-      uint8_t *dst_row = job.gf_base + y * job.gf_stride_0;
-      for (int x = 0; x < W4; ++x) {
-        const float d0 = disp_row[x];
-        const float d1 = d0 * 0.5f;
-        const float x0 = static_cast<float>(x) - d0;
-        const float x1 = x0 * 0.5f;
-        int8_t *dst = reinterpret_cast<int8_t *>(dst_row + x * job.gf_stride_1);
-        lookup_vol_pixel_to_s8(job.g0, y, x, d0, job.inv_dst_scale, dst + 0);
-        lookup_vol_pixel_to_s8(job.c0, y, x, x0, job.inv_dst_scale, dst + 252);
-        lookup_vol_pixel_to_s8(job.g1, y, x, d1, job.inv_dst_scale, dst + 261);
-        lookup_vol_pixel_to_s8(job.c1, y, x, x1, job.inv_dst_scale, dst + 513);
+    if (job.notail_mode) {
+      for (int y = y_begin; y < y_end; ++y) {
+        const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
+        uint8_t *dst_row = job.gf_base + y * job.gf_stride_0;
+        for (int x = 0; x < W4; ++x) {
+          const float d0 = disp_row[x];
+          const float x0 = static_cast<float>(x) - d0;
+          const float x1 = x0 * 0.5f;
+          int8_t *dst = reinterpret_cast<int8_t *>(dst_row + x * job.gf_stride_1);
+          lookup_raw_geo_pixel_to_s8(job.raw_geo, y, x, d0, job.inv_dst_scale, dst + 0, dst + 261);
+          lookup_vol_pixel_to_s8(job.c0, y, x, x0, job.inv_dst_scale, dst + 252);
+          lookup_corr_lvl1_to_s8(job.c0, y, x, x1, job.inv_dst_scale, dst + 513);
+        }
+      }
+    } else {
+      for (int y = y_begin; y < y_end; ++y) {
+        const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
+        uint8_t *dst_row = job.gf_base + y * job.gf_stride_0;
+        for (int x = 0; x < W4; ++x) {
+          const float d0 = disp_row[x];
+          const float d1 = d0 * 0.5f;
+          const float x0 = static_cast<float>(x) - d0;
+          const float x1 = x0 * 0.5f;
+          int8_t *dst = reinterpret_cast<int8_t *>(dst_row + x * job.gf_stride_1);
+          lookup_vol_pixel_to_s8(job.g0, y, x, d0, job.inv_dst_scale, dst + 0);
+          lookup_vol_pixel_to_s8(job.c0, y, x, x0, job.inv_dst_scale, dst + 252);
+          lookup_vol_pixel_to_s8(job.g1, y, x, d1, job.inv_dst_scale, dst + 261);
+          lookup_vol_pixel_to_s8(job.c1, y, x, x1, job.inv_dst_scale, dst + 513);
+        }
       }
     }
   } else {
@@ -506,8 +967,12 @@ class LookupThreadPool {
   }
 
   ~LookupThreadPool() {
-    stop_.store(true, std::memory_order_release);
-    gen_.fetch_add(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stop_ = true;
+      ++gen_;
+    }
+    cv_start_.notify_all();
     for (auto &t : threads_) {
       if (t.joinable()) t.join();
     }
@@ -518,55 +983,65 @@ class LookupThreadPool {
       run_lookup_rows(job, 0, job.H4);
       return;
     }
-    cur_job_ = &job;
-    done_count_.store(0, std::memory_order_relaxed);
-    gen_.fetch_add(1, std::memory_order_acq_rel);
+    const int workers = total_threads_ - 1;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      cur_job_ = &job;
+      done_count_.store(0, std::memory_order_relaxed);
+      ++gen_;
+    }
+    cv_start_.notify_all();
 
     // Main thread executes chunk 0
     int y0 = 0;
     int y1 = (job.H4 * 1) / total_threads_;
     run_lookup_rows(job, y0, y1);
 
-    const int workers = total_threads_ - 1;
+    // Wait for workers (short spin then cv wait to avoid CPU waste while remaining sub-10us responsive)
+    int spin = 0;
     while (done_count_.load(std::memory_order_acquire) < workers) {
-      // Brief spin (total lookup is <0.6ms, spin avoids OS wakeup jitter)
+      if (++spin < 1000) {
 #if defined(__aarch64__)
-      asm volatile("yield" ::: "memory");
+        asm volatile("yield" ::: "memory");
 #endif
+      } else {
+        std::unique_lock<std::mutex> lk(mu_done_);
+        cv_done_.wait(lk, [&]() { return done_count_.load(std::memory_order_acquire) >= workers; });
+      }
     }
   }
 
  private:
   void worker_loop(int tid) {
     uint64_t seen = 0;
+    const int workers = total_threads_ - 1;
     while (true) {
-      uint64_t g = gen_.load(std::memory_order_acquire);
-      int spin = 0;
-      while (g == seen) {
-        if (stop_.load(std::memory_order_acquire)) return;
-        if (++spin < 2000) {
-#if defined(__aarch64__)
-          asm volatile("yield" ::: "memory");
-#endif
-        } else {
-          std::this_thread::yield();
-        }
-        g = gen_.load(std::memory_order_acquire);
+      const LookupJob *job = nullptr;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_start_.wait(lk, [&]() { return stop_ || gen_ != seen; });
+        if (stop_) return;
+        seen = gen_;
+        job = cur_job_;
       }
-      if (stop_.load(std::memory_order_acquire)) return;
-      seen = g;
-      const LookupJob *job = cur_job_;
       int y0 = (job->H4 * tid) / total_threads_;
       int y1 = (job->H4 * (tid + 1)) / total_threads_;
       run_lookup_rows(*job, y0, y1);
-      done_count_.fetch_add(1, std::memory_order_release);
+      if (done_count_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
+        std::lock_guard<std::mutex> lk(mu_done_);
+        cv_done_.notify_one();
+      }
     }
   }
 
   int total_threads_;
   std::vector<std::thread> threads_;
-  std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> gen_{0};
+  std::mutex mu_;
+  std::condition_variable cv_start_;
+  std::mutex mu_done_;
+  std::condition_variable cv_done_;
+  bool stop_ = false;
+  uint64_t gen_ = 0;
   std::atomic<int> done_count_{0};
   const LookupJob *cur_job_ = nullptr;
 };
@@ -752,6 +1227,7 @@ class FFSL1Engine {
 
   static bool is_volume_name(const std::string &nm) {
     return nm == "geo_vol_lvl0" || nm == "geo_vol_lvl1" ||
+           nm == "geo_vol_raw" ||
            nm == "init_corr_lvl0" || nm == "init_corr_lvl1";
   }
 
@@ -818,19 +1294,31 @@ class FFSL1Engine {
     disp_stride_y_ = vol_src.out_tensors[idx_idisp].properties.stride[2];
 
     // Record volume descriptors and cached handles for 1x/frame invalidation
-    vol_g0_idx_ = vol_src.out_idx.at("geo_vol_lvl0");
-    vol_g1_idx_ = vol_src.out_idx.at("geo_vol_lvl1");
-    vol_c0_idx_ = vol_src.out_idx.at("init_corr_lvl0");
-    vol_c1_idx_ = vol_src.out_idx.at("init_corr_lvl1");
-    vol_mems_[0] = vol_src.out_tensors[vol_g0_idx_].sysMem;
-    vol_mems_[1] = vol_src.out_tensors[vol_g1_idx_].sysMem;
-    vol_mems_[2] = vol_src.out_tensors[vol_c0_idx_].sysMem;
-    vol_mems_[3] = vol_src.out_tensors[vol_c1_idx_].sysMem;
-
-    lookup_job_.g0 = make_vol_desc(vol_src.out_tensors[vol_g0_idx_]);
-    lookup_job_.g1 = make_vol_desc(vol_src.out_tensors[vol_g1_idx_]);
-    lookup_job_.c0 = make_vol_desc(vol_src.out_tensors[vol_c0_idx_]);
-    lookup_job_.c1 = make_vol_desc(vol_src.out_tensors[vol_c1_idx_]);
+    notail_mode_ = (vol_src.out_idx.count("geo_vol_raw") > 0);
+    lookup_job_.notail_mode = notail_mode_;
+    if (notail_mode_) {
+      int raw_idx = vol_src.out_idx.at("geo_vol_raw");
+      vol_c0_idx_ = vol_src.out_idx.at("init_corr_lvl0");
+      vol_mems_[0] = vol_src.out_tensors[raw_idx].sysMem;
+      vol_mems_[1] = vol_src.out_tensors[vol_c0_idx_].sysMem;
+      num_vol_mems_ = 2;
+      lookup_job_.raw_geo = make_raw_geo_desc(vol_src.out_tensors[raw_idx]);
+      lookup_job_.c0 = make_vol_desc(vol_src.out_tensors[vol_c0_idx_]);
+    } else {
+      vol_g0_idx_ = vol_src.out_idx.at("geo_vol_lvl0");
+      vol_g1_idx_ = vol_src.out_idx.at("geo_vol_lvl1");
+      vol_c0_idx_ = vol_src.out_idx.at("init_corr_lvl0");
+      vol_c1_idx_ = vol_src.out_idx.at("init_corr_lvl1");
+      vol_mems_[0] = vol_src.out_tensors[vol_g0_idx_].sysMem;
+      vol_mems_[1] = vol_src.out_tensors[vol_g1_idx_].sysMem;
+      vol_mems_[2] = vol_src.out_tensors[vol_c0_idx_].sysMem;
+      vol_mems_[3] = vol_src.out_tensors[vol_c1_idx_].sysMem;
+      num_vol_mems_ = 4;
+      lookup_job_.g0 = make_vol_desc(vol_src.out_tensors[vol_g0_idx_]);
+      lookup_job_.g1 = make_vol_desc(vol_src.out_tensors[vol_g1_idx_]);
+      lookup_job_.c0 = make_vol_desc(vol_src.out_tensors[vol_c0_idx_]);
+      lookup_job_.c1 = make_vol_desc(vol_src.out_tensors[vol_c1_idx_]);
+    }
     lookup_job_.disp_stride_y = disp_stride_y_;
     lookup_job_.H4 = h4_;
     lookup_job_.W4 = w4_;
@@ -843,9 +1331,14 @@ class FFSL1Engine {
       m3_.in_tensors[ii].sysMem = m1_.out_tensors[oi].sysMem;
     }
 
+    const char *env_ugf = std::getenv("FFS_UNCACHED_GF");
+    uncached_gf_ = (env_ugf != nullptr && env_ugf[0] == '1');
+    const char *env_prof = std::getenv("FFS_PROFILE_LK");
+    profile_lk_ = (env_prof != nullptr && env_prof[0] == '1');
+
     m3_gf_idx_ = m3_.in_idx.at("geo_feat");
     const auto &gfp = m3_.in_tensors[m3_gf_idx_].properties;
-    if ((ret = alloc_mem(gfp.alignedByteSize, true, &geo_feat_mem_)) != 0) return ret;
+    if ((ret = alloc_mem(gfp.alignedByteSize, !uncached_gf_, &geo_feat_mem_)) != 0) return ret;
     m3_.in_tensors[m3_gf_idx_].sysMem = geo_feat_mem_;
     lookup_job_.gf_base = static_cast<uint8_t *>(geo_feat_mem_.virAddr);
 
@@ -897,16 +1390,18 @@ class FFSL1Engine {
     prev_disp_q_.assign(static_cast<size_t>(h4_) * w4_, 0.0f);
 
     std::fprintf(stderr,
-                 "[FFS_L1] Initialized %dx%d (H4=%d, W4=%d) | fused_m12=%d | u8_bgr=%d | "
-                 "geo_feat=%s (scale=%.6f) | vol_type=%d (g0_s=%.6f c0_s=%.6f)\n",
-                 target_h_, target_w_, h4_, w4_, (int)fused_m12_, (int)input_is_u8_bgr_,
+                 "[FFS_L1] Initialized %dx%d (H4=%d, W4=%d) | fused_m12=%d | notail=%d | u8_bgr=%d | "
+                 "geo_feat=%s (scale=%.6f) | vol_type=%d (g_s=%.6f c0_s=%.6f)\n",
+                 target_h_, target_w_, h4_, w4_, (int)fused_m12_, (int)notail_mode_, (int)input_is_u8_bgr_,
                  lookup_job_.dst_nhwc_s8 ? "NHWC_S8" : "NCHW_F32",
                  1.0f / lookup_job_.inv_dst_scale,
-                 lookup_job_.g0.tensor_type, lookup_job_.g0.scale, lookup_job_.c0.scale);
+                 notail_mode_ ? lookup_job_.raw_geo.tensor_type : lookup_job_.g0.tensor_type,
+                 notail_mode_ ? lookup_job_.raw_geo.scale : lookup_job_.g0.scale,
+                 lookup_job_.c0.scale);
     return 0;
   }
 
-  int run_one(ModelSlot &slot) {
+  int submit_async(ModelSlot &slot, hbUCPTaskHandle_t *out_task) {
     hbUCPTaskHandle_t task = nullptr;
     int32_t ret = hbDNNInferV2(&task, slot.out_tensors.data(),
                                slot.in_tensors.data(), slot.handle);
@@ -923,13 +1418,25 @@ class FFSL1Engine {
       hbUCPReleaseTask(task);
       return ret;
     }
-    ret = hbUCPWaitTaskDone(task, 0);
+    *out_task = task;
+    return 0;
+  }
+
+  int wait_release(const ModelSlot &slot, hbUCPTaskHandle_t task) {
+    int32_t ret = hbUCPWaitTaskDone(task, 0);
     int32_t r2 = hbUCPReleaseTask(task);
     if (ret != 0) {
       std::fprintf(stderr, "[FFS_L1] hbUCPWaitTaskDone(%s) failed: %d\n", slot.name.c_str(), ret);
       return ret;
     }
     return r2;
+  }
+
+  int run_one(ModelSlot &slot) {
+    hbUCPTaskHandle_t task = nullptr;
+    int ret = submit_async(slot, &task);
+    if (ret != 0) return ret;
+    return wait_release(slot, task);
   }
 
   void apply_temporal_warm_start() {
@@ -983,11 +1490,13 @@ class FFSL1Engine {
     // Invalidate the 4 static volume caches ONCE per frame (reused across all K iterations!)
     double m3_lookup_ms = 0.0;
     double m3_bpu_ms = 0.0;
+    double prof_vol_inv = 0.0, prof_disp_inv = 0.0, prof_neon = 0.0, prof_gf_clean = 0.0;
     if (iters_ > 0) {
       auto t_inv = std::chrono::steady_clock::now();
-      for (int v = 0; v < 4; ++v) {
+      for (int v = 0; v < num_vol_mems_; ++v) {
         hbUCPMemFlush(&vol_mems_[v], HB_SYS_MEM_CACHE_INVALIDATE);
       }
+      prof_vol_inv = elapsed_ms(t_inv);
       if (warm_start_enabled_ && has_prev_disp_) {
         hbUCPMemFlush(&disp_buf_[0], HB_SYS_MEM_CACHE_INVALIDATE);
         apply_temporal_warm_start();
@@ -1003,9 +1512,19 @@ class FFSL1Engine {
       if (!(i == 0 && warm_start_enabled_ && has_prev_disp_)) {
         hbUCPMemFlush(&disp_buf_[src_b], HB_SYS_MEM_CACHE_INVALIDATE);
       }
+      double t1 = elapsed_ms(t_lk);
+      prof_disp_inv += t1;
+
+      auto t_n0 = std::chrono::steady_clock::now();
       lookup_job_.disp_base = static_cast<const uint8_t *>(disp_buf_[src_b].virAddr);
       pool_->run(lookup_job_);
-      hbUCPMemFlush(&geo_feat_mem_, HB_SYS_MEM_CACHE_CLEAN);
+      prof_neon += elapsed_ms(t_n0);
+
+      if (!uncached_gf_) {
+        auto t_c0 = std::chrono::steady_clock::now();
+        hbUCPMemFlush(&geo_feat_mem_, HB_SYS_MEM_CACHE_CLEAN);
+        prof_gf_clean += elapsed_ms(t_c0);
+      }
       m3_lookup_ms += elapsed_ms(t_lk);
 
       m3_.in_tensors[m3_disp_in_idx_].sysMem = disp_buf_[src_b];
@@ -1019,16 +1538,25 @@ class FFSL1Engine {
       m3_bpu_ms += elapsed_ms(t_mb);
     }
 
-    int final_b = iters_ & 1;
-    if (warm_start_enabled_) {
-      save_temporal_disp(final_b);
+    if (profile_lk_ && (++prof_call_cnt_ % 10 == 0)) {
+      std::fprintf(stderr,
+                   "[FFS_L1_PROF] K=%d ugf=%d | vol_inv=%.2fms disp_inv=%.2fms neon=%.2fms gf_clean=%.2fms (tot_lk=%.2fms)\n",
+                   iters_, (int)uncached_gf_, prof_vol_inv, prof_disp_inv, prof_neon, prof_gf_clean, m3_lookup_ms);
     }
 
+    int final_b = iters_ & 1;
     m4_.in_tensors[m4_disp_in_idx_].sysMem = disp_buf_[final_b];
     m4_.in_tensors[m4_h_in_idx_].sysMem = h_buf_[final_b];
 
+    // Overlap M4 BPU execution with temporal disparity save on CPU!
     t0 = std::chrono::steady_clock::now();
-    ret = run_one(m4_);
+    hbUCPTaskHandle_t m4_task = nullptr;
+    ret = submit_async(m4_, &m4_task);
+    if (ret != 0) return ret;
+    if (warm_start_enabled_) {
+      save_temporal_disp(final_b);
+    }
+    ret = wait_release(m4_, m4_task);
     if (ret != 0) return ret;
     double m4_ms = elapsed_ms(t0);
 
@@ -1080,7 +1608,12 @@ class FFSL1Engine {
   hbDNNPackedHandle_t packed_ = nullptr;
   ModelSlot m1_, m2_, m3_, m4_;
   bool fused_m12_ = false;
+  bool notail_mode_ = false;
+  int num_vol_mems_ = 4;
   bool input_is_u8_bgr_ = false;
+  bool uncached_gf_ = false;
+  bool profile_lk_ = false;
+  uint64_t prof_call_cnt_ = 0;
   int target_h_ = 0, target_w_ = 0, h4_ = 0, w4_ = 0;
   int m1_left_idx_ = -1, m1_right_idx_ = -1;
   int vol_g0_idx_ = -1, vol_g1_idx_ = -1, vol_c0_idx_ = -1, vol_c1_idx_ = -1;

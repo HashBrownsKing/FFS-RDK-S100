@@ -352,6 +352,7 @@ def main() -> None:
     ap.add_argument("--warmup", type=int, default=10)
     ap.add_argument("--repeat", type=int, default=40)
     ap.add_argument("--bench-async", action="store_true")
+    ap.add_argument("--bench-temporal", action="store_true", help="Benchmark consistency-gated temporal warm-start (K=2,3)")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -441,6 +442,62 @@ def main() -> None:
                     flush=True,
                 )
             report["k_results"][f"K={K}"] = k_rec
+
+        if args.bench_temporal and samples:
+            report["temporal_warm_start"] = {}
+            for K_ws in (2, 3):
+                engine.set_iters(K_ws)
+                engine.set_temporal(True, diff_thresh=2.5, alpha=0.7)
+                print(f"\n--- Evaluating Temporal Warm-Start K={K_ws} (steady stream) ---", flush=True)
+                ws_rows = []
+                for name, lp, rp, gt_p, mask_p in samples:
+                    engine.reset_temporal()
+                    l_bgr = cv2.imread(str(lp), cv2.IMREAD_COLOR)
+                    r_bgr = cv2.imread(str(rp), cv2.IMREAD_COLOR)
+                    # Simulate 5 consecutive frames (frame 0 cold, frames 1..4 warm-started)
+                    for _ in range(max(args.warmup, 5)):
+                        engine.infer_images(l_bgr, r_bgr, restore_orig_size=True)
+                    runs = []
+                    disp_orig = None
+                    for _ in range(args.repeat):
+                        disp_orig, _, tm = engine.infer_images(l_bgr, r_bgr, restore_orig_size=True)
+                        runs.append(tm)
+                    avg_tm = {k: round(float(np.mean([r[k] for r in runs])), 3) for k in runs[0].keys()}
+                    avg_tm["bpu_fps"] = round(1000.0 / avg_tm["bpu_e2e_ms"], 2)
+                    rec = {"sample": name, "timings": avg_tm}
+                    m_str = ""
+                    if gt_p.exists():
+                        gt = read_pfm(str(gt_p))
+                        nocc = None
+                        if mask_p.exists():
+                            mi = cv2.imread(str(mask_p), cv2.IMREAD_GRAYSCALE)
+                            if mi is not None and mi.shape == gt.shape:
+                                nocc = mi == 255
+                        mn = compute_stereo_metrics(disp_orig, gt, nocc)
+                        rec["metrics_nocc"] = {k: round(v, 3) if isinstance(v, float) else v for k, v in mn.items()}
+                        m_str = f" | nocc EPE={mn['EPE']:.3f} BP-2={mn['BP-2']:.2f}% D1={mn['D1']:.2f}%"
+                    ws_rows.append(rec)
+                    print(
+                        f"  [WS {name:9s}] BPU+NEON={avg_tm['bpu_e2e_ms']:5.2f}ms ({avg_tm['bpu_fps']:5.2f} FPS){m_str}",
+                        flush=True,
+                    )
+                ws_rec: Dict = {
+                    "samples": ws_rows,
+                    "mean_bpu_e2e_ms": round(float(np.mean([r["timings"]["bpu_e2e_ms"] for r in ws_rows])), 3),
+                    "mean_bpu_fps": round(1000.0 / float(np.mean([r["timings"]["bpu_e2e_ms"] for r in ws_rows])), 2),
+                }
+                if args.bench_async:
+                    engine.reset_temporal()
+                    l0 = cv2.imread(str(samples[0][1]), cv2.IMREAD_COLOR)
+                    r0 = cv2.imread(str(samples[0][2]), cv2.IMREAD_COLOR)
+                    async_res = benchmark_3thread_async(engine, l0, r0, num_frames=100, warmup=15, do_jpeg=True)
+                    ws_rec["async_3thread"] = async_res
+                    print(
+                        f"  [WS 3-Thread Async] wall={async_res['async_3thread_ms']:.2f}ms -> **{async_res['async_3thread_fps']:.2f} FPS**",
+                        flush=True,
+                    )
+                report["temporal_warm_start"][f"K={K_ws}"] = ws_rec
+            engine.set_temporal(False)
     finally:
         engine.close()
 
