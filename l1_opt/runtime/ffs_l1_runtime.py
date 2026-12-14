@@ -445,7 +445,7 @@ def main() -> None:
 
         if args.bench_temporal and samples:
             report["temporal_warm_start"] = {}
-            for K_ws in (2, 3):
+            for K_ws in (1, 2, 3):
                 engine.set_iters(K_ws)
                 engine.set_temporal(True, diff_thresh=2.5, alpha=0.7)
                 print(f"\n--- Evaluating Temporal Warm-Start K={K_ws} (steady stream) ---", flush=True)

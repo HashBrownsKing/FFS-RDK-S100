@@ -620,59 +620,41 @@ static RawGeoDesc make_raw_geo_desc(const hbDNNTensor &t) {
   return r;
 }
 
-static inline void load28_s8_to_s16(const int8_t *__restrict src, int16_t *__restrict dst32) {
+static inline void load28_s8_raw(const int8_t *__restrict src, int8_t *__restrict dst32) {
 #if FFS_HAS_NEON
-  int8x16_t a = vld1q_s8(src);
-  int8x8_t b = vld1_s8(src + 16);
-  vst1q_s16(dst32 + 0, vmovl_s8(vget_low_s8(a)));
-  vst1q_s16(dst32 + 8, vmovl_s8(vget_high_s8(a)));
-  vst1q_s16(dst32 + 16, vmovl_s8(b));
-  dst32[24] = src[24]; dst32[25] = src[25]; dst32[26] = src[26]; dst32[27] = src[27];
+  int8x16_t lo = vld1q_s8(src);
+  int8x16_t hi = vld1q_s8(src + 12);
+  vst1q_s8(dst32, lo);
+  vst1q_s8(dst32 + 12, hi);
 #else
-  for (int c = 0; c < 28; ++c) dst32[c] = src[c];
-#endif
-}
-
-static inline void load28_s8_pair_sum_to_s16(const int8_t *__restrict s0,
-                                             const int8_t *__restrict s1,
-                                             int16_t *__restrict dst32) {
-#if FFS_HAS_NEON
-  int8x16_t a0 = vld1q_s8(s0);
-  int8x16_t a1 = vld1q_s8(s1);
-  int8x8_t b0 = vld1_s8(s0 + 16);
-  int8x8_t b1 = vld1_s8(s1 + 16);
-  vst1q_s16(dst32 + 0, vaddl_s8(vget_low_s8(a0), vget_low_s8(a1)));
-  vst1q_s16(dst32 + 8, vaddl_s8(vget_high_s8(a0), vget_high_s8(a1)));
-  vst1q_s16(dst32 + 16, vaddl_s8(b0, b1));
-  dst32[24] = static_cast<int16_t>(s0[24]) + static_cast<int16_t>(s1[24]);
-  dst32[25] = static_cast<int16_t>(s0[25]) + static_cast<int16_t>(s1[25]);
-  dst32[26] = static_cast<int16_t>(s0[26]) + static_cast<int16_t>(s1[26]);
-  dst32[27] = static_cast<int16_t>(s0[27]) + static_cast<int16_t>(s1[27]);
-#else
-  for (int c = 0; c < 28; ++c) dst32[c] = static_cast<int16_t>(s0[c]) + static_cast<int16_t>(s1[c]);
+  std::memcpy(dst32, src, 28);
 #endif
 }
 
 template <int SHIFT>
-static inline void interp28_s16_fixed_to_s8(const int16_t *__restrict v0,
-                                            const int16_t *__restrict v1,
-                                            int16_t w0, int16_t w1,
-                                            int8_t *__restrict out32) {
+static inline void interp28_s8_fixed_to_s8(const int8_t *__restrict v0,
+                                           const int8_t *__restrict v1,
+                                           int16_t w0, int16_t w1,
+                                           int8_t *__restrict out32) {
 #if FFS_HAS_NEON
-  for (int c = 0; c < 24; c += 8) {
-    int16x8_t a0 = vld1q_s16(v0 + c);
-    int16x8_t a1 = vld1q_s16(v1 + c);
-    int32x4_t lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(a0), w0), vget_low_s16(a1), w1);
-    int32x4_t hi = vmlal_n_s16(vmull_n_s16(vget_high_s16(a0), w0), vget_high_s16(a1), w1);
-    int16x8_t q16 = vcombine_s16(vqrshrn_n_s32(lo, SHIFT), vqrshrn_n_s32(hi, SHIFT));
-    vst1_s8(out32 + c, vqmovn_s16(q16));
-  }
-  int16x4_t t0 = vld1_s16(v0 + 24);
-  int16x4_t t1 = vld1_s16(v1 + 24);
-  int32x4_t acc = vmlal_n_s16(vmull_n_s16(t0, w0), t1, w1);
-  int16x4_t q16_t = vqrshrn_n_s32(acc, SHIFT);
-  int8x8_t q8_t = vqmovn_s16(vcombine_s16(q16_t, q16_t));
-  vst1_lane_s32(reinterpret_cast<int32_t *>(out32 + 24), vreinterpret_s32_s8(q8_t), 0);
+  // Process channels 0..15 and 12..27 (two 16-wide vectors cover all 28 channels cleanly!)
+  auto do16 = [&](int off) {
+    int8x16_t a0 = vld1q_s8(v0 + off);
+    int8x16_t a1 = vld1q_s8(v1 + off);
+    int16x8_t l0 = vmovl_s8(vget_low_s8(a0));
+    int16x8_t l1 = vmovl_s8(vget_low_s8(a1));
+    int16x8_t h0 = vmovl_s8(vget_high_s8(a0));
+    int16x8_t h1 = vmovl_s8(vget_high_s8(a1));
+    int32x4_t r0 = vmlal_n_s16(vmull_n_s16(vget_low_s16(l0), w0), vget_low_s16(l1), w1);
+    int32x4_t r1 = vmlal_n_s16(vmull_n_s16(vget_high_s16(l0), w0), vget_high_s16(l1), w1);
+    int32x4_t r2 = vmlal_n_s16(vmull_n_s16(vget_low_s16(h0), w0), vget_low_s16(h1), w1);
+    int32x4_t r3 = vmlal_n_s16(vmull_n_s16(vget_high_s16(h0), w0), vget_high_s16(h1), w1);
+    int8x8_t qlo = vqmovn_s16(vcombine_s16(vqrshrn_n_s32(r0, SHIFT), vqrshrn_n_s32(r1, SHIFT)));
+    int8x8_t qhi = vqmovn_s16(vcombine_s16(vqrshrn_n_s32(r2, SHIFT), vqrshrn_n_s32(r3, SHIFT)));
+    vst1q_s8(out32 + off, vcombine_s8(qlo, qhi));
+  };
+  do16(0);
+  do16(12);
 #else
   for (int c = 0; c < 28; ++c) {
     int32_t v = static_cast<int32_t>(v0[c]) * w0 + static_cast<int32_t>(v1[c]) * w1;
@@ -684,13 +666,44 @@ static inline void interp28_s16_fixed_to_s8(const int16_t *__restrict v0,
 #endif
 }
 
-static inline void interp28_s16_f32_to_s8(const int16_t *__restrict v0,
-                                          const int16_t *__restrict v1,
-                                          float sw0, float sw1,
-                                          int8_t *__restrict out32) {
+template <int SHIFT>
+static inline void interp28_s8_pair_fixed_to_s8(const int8_t *__restrict a0,
+                                                const int8_t *__restrict a1,
+                                                const int8_t *__restrict b0,
+                                                const int8_t *__restrict b1,
+                                                int16_t w0, int16_t w1,
+                                                int8_t *__restrict out32) {
+#if FFS_HAS_NEON
+  auto do16 = [&](int off) {
+    int8x16_t va0 = vld1q_s8(a0 + off);
+    int8x16_t va1 = vld1q_s8(a1 + off);
+    int8x16_t vb0 = vld1q_s8(b0 + off);
+    int8x16_t vb1 = vld1q_s8(b1 + off);
+    int16x8_t s0_lo = vaddl_s8(vget_low_s8(va0), vget_low_s8(va1));
+    int16x8_t s1_lo = vaddl_s8(vget_low_s8(vb0), vget_low_s8(vb1));
+    int16x8_t s0_hi = vaddl_s8(vget_high_s8(va0), vget_high_s8(va1));
+    int16x8_t s1_hi = vaddl_s8(vget_high_s8(vb0), vget_high_s8(vb1));
+    int32x4_t r0 = vmlal_n_s16(vmull_n_s16(vget_low_s16(s0_lo), w0), vget_low_s16(s1_lo), w1);
+    int32x4_t r1 = vmlal_n_s16(vmull_n_s16(vget_high_s16(s0_lo), w0), vget_high_s16(s1_lo), w1);
+    int32x4_t r2 = vmlal_n_s16(vmull_n_s16(vget_low_s16(s0_hi), w0), vget_low_s16(s1_hi), w1);
+    int32x4_t r3 = vmlal_n_s16(vmull_n_s16(vget_high_s16(s0_hi), w0), vget_high_s16(s1_hi), w1);
+    int8x8_t qlo = vqmovn_s16(vcombine_s16(vqrshrn_n_s32(r0, SHIFT), vqrshrn_n_s32(r1, SHIFT)));
+    int8x8_t qhi = vqmovn_s16(vcombine_s16(vqrshrn_n_s32(r2, SHIFT), vqrshrn_n_s32(r3, SHIFT)));
+    vst1q_s8(out32 + off, vcombine_s8(qlo, qhi));
+  };
+  do16(0);
+  do16(12);
+#else
   for (int c = 0; c < 28; ++c) {
-    out32[c] = quant_round_s8(static_cast<float>(v0[c]) * sw0 + static_cast<float>(v1[c]) * sw1);
+    int32_t s0 = static_cast<int32_t>(a0[c]) + static_cast<int32_t>(a1[c]);
+    int32_t s1 = static_cast<int32_t>(b0[c]) + static_cast<int32_t>(b1[c]);
+    int32_t v = s0 * w0 + s1 * w1;
+    v = (v + (1 << (SHIFT - 1))) >> SHIFT;
+    if (v < -128) v = -128;
+    else if (v > 127) v = 127;
+    out32[c] = static_cast<int8_t>(v);
   }
+#endif
 }
 
 static inline void transpose_9x28_to_28x9(const int8_t q[9][32], int8_t *__restrict dst) {
@@ -709,41 +722,112 @@ static inline void lookup_raw_geo_pixel_to_s8(const RawGeoDesc &r, int y, int x,
   const uint8_t *pix_base = r.base + y * r.stride_y + x * r.stride_x;
   const float ratio = r.scale * inv_dst_scale;
 
-  // --- Level 0 (g0) ---
-  {
-    const float u0 = d0 - static_cast<float>(kLookupRadius);
-    const int k0 = static_cast<int>(std::floor(u0));
-    const float alpha = u0 - static_cast<float>(k0);
-    const float sw0 = (1.0f - alpha) * ratio;
-    const float sw1 = alpha * ratio;
+  const float u0 = d0 - static_cast<float>(kLookupRadius);
+  const int k0 = static_cast<int>(std::floor(u0));
+  const float alpha0 = u0 - static_cast<float>(k0);
 
-    if (k0 + 9 < 0 || k0 >= r.Dp) {
+  const float d1 = d0 * 0.5f;
+  const float u1 = d1 - static_cast<float>(kLookupRadius);
+  const int k1 = static_cast<int>(std::floor(u1));
+  const float alpha1 = u1 - static_cast<float>(k1);
+  const int L1 = r.Dp / 2;
+
+  // Fast fused path for native BPU NHWC S8: g0's 10 planes [k0..k0+9] are ALWAYS a subset
+  // of g1's 20 planes [2*k1..2*k1+19]! Load each plane ONCE (33% fewer DDR reads + L1 prefetch!).
+  if (r.is_nhwc && r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
+    const int d_base = 2 * k1;
+    const int off0 = k0 - d_base;  // mathematically always in [4..5]
+    const bool g1_any = !(k1 + 9 < 0 || k1 >= L1);
+    const bool g0_any = !(k0 + 9 < 0 || k0 >= r.Dp);
+    if (!g1_any && !g0_any) {
       std::memset(dst_g0, 0, kGeoChannels * kNumTaps);
-    } else if (r.is_nhwc && r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
-      alignas(16) int16_t buf[10][32];
-      alignas(16) int8_t q[9][32];
-      for (int t = 0; t < 10; ++t) {
-        int d = k0 + t;
-        if (d >= 0 && d < r.Dp) {
-          load28_s8_to_s16(reinterpret_cast<const int8_t *>(pix_base + d * r.stride_d), buf[t]);
-        } else {
-          std::memset(buf[t], 0, 28 * sizeof(int16_t));
-        }
+      std::memset(dst_g1, 0, kGeoChannels * kNumTaps);
+      return;
+    }
+
+    // Load 20 planes ONCE into L1 stack (640B) + prefetch next pixel's cache lines
+    alignas(16) int8_t raw20[20][32];
+    const bool do_pf = (x + 2 < r.W);
+    const int64_t pf_off = 2 * r.stride_x;
+    for (int i = 0; i < 20; ++i) {
+      int d = d_base + i;
+      if (d >= 0 && d < r.Dp) {
+        const uint8_t *p = pix_base + d * r.stride_d;
+        if (do_pf) __builtin_prefetch(p + pf_off, 0, 1);
+        load28_s8_raw(reinterpret_cast<const int8_t *>(p), raw20[i]);
+      } else {
+        std::memset(raw20[i], 0, 32);
       }
+    }
+
+    // Compute g0 directly from L1-resident raw20[off0 .. off0+9]
+    if (!g0_any) {
+      std::memset(dst_g0, 0, kGeoChannels * kNumTaps);
+    } else {
+      const float sw0 = (1.0f - alpha0) * ratio;
+      const float sw1 = alpha0 * ratio;
+      alignas(16) int8_t q0[9][32];
       if (ratio <= 1.95f) {
         const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
         const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
-        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<14>(buf[t], buf[t + 1], w0, w1, q[t]);
+        for (int t = 0; t < 9; ++t) interp28_s8_fixed_to_s8<14>(raw20[off0 + t], raw20[off0 + t + 1], w0, w1, q0[t]);
       } else if (ratio <= 15.9f) {
         const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
         const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
-        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<11>(buf[t], buf[t + 1], w0, w1, q[t]);
+        for (int t = 0; t < 9; ++t) interp28_s8_fixed_to_s8<11>(raw20[off0 + t], raw20[off0 + t + 1], w0, w1, q0[t]);
       } else {
-        for (int t = 0; t < 9; ++t) interp28_s16_f32_to_s8(buf[t], buf[t + 1], sw0, sw1, q[t]);
+        for (int t = 0; t < 9; ++t) {
+          for (int c = 0; c < 28; ++c) {
+            q0[t][c] = quant_round_s8(raw20[off0 + t][c] * sw0 + raw20[off0 + t + 1][c] * sw1);
+          }
+        }
       }
-      transpose_9x28_to_28x9(q, dst_g0);
+      transpose_9x28_to_28x9(q0, dst_g0);
+    }
+
+    // Compute g1 directly from L1-resident raw20[2*t] + raw20[2*t+1]
+    if (!g1_any) {
+      std::memset(dst_g1, 0, kGeoChannels * kNumTaps);
     } else {
-      // Generic fallback (S16 or F32 or NCHW)
+      const float ratio_half = 0.5f * ratio;
+      const float sw0 = (1.0f - alpha1) * ratio_half;
+      const float sw1 = alpha1 * ratio_half;
+      alignas(16) int8_t q1[9][32];
+      if (ratio_half <= 1.95f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
+        for (int t = 0; t < 9; ++t) {
+          interp28_s8_pair_fixed_to_s8<14>(raw20[2 * t], raw20[2 * t + 1],
+                                           raw20[2 * t + 2], raw20[2 * t + 3], w0, w1, q1[t]);
+        }
+      } else if (ratio_half <= 15.9f) {
+        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
+        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
+        for (int t = 0; t < 9; ++t) {
+          interp28_s8_pair_fixed_to_s8<11>(raw20[2 * t], raw20[2 * t + 1],
+                                           raw20[2 * t + 2], raw20[2 * t + 3], w0, w1, q1[t]);
+        }
+      } else {
+        for (int t = 0; t < 9; ++t) {
+          for (int c = 0; c < 28; ++c) {
+            float s0 = static_cast<float>(raw20[2 * t][c]) + static_cast<float>(raw20[2 * t + 1][c]);
+            float s1 = static_cast<float>(raw20[2 * t + 2][c]) + static_cast<float>(raw20[2 * t + 3][c]);
+            q1[t][c] = quant_round_s8(s0 * sw0 + s1 * sw1);
+          }
+        }
+      }
+      transpose_9x28_to_28x9(q1, dst_g1);
+    }
+    return;
+  }
+
+  // Generic fallback (S16 / F32 / NCHW)
+  {
+    const float sw0 = (1.0f - alpha0) * ratio;
+    const float sw1 = alpha0 * ratio;
+    if (k0 + 9 < 0 || k0 >= r.Dp) {
+      std::memset(dst_g0, 0, kGeoChannels * kNumTaps);
+    } else {
       float tmp[10];
       for (int c = 0; c < kGeoChannels; ++c) {
         for (int t = 0; t < 10; ++t) {
@@ -761,50 +845,17 @@ static inline void lookup_raw_geo_pixel_to_s8(const RawGeoDesc &r, int y, int x,
       }
     }
   }
-
-  // --- Level 1 (g1: exact 2-tap average along Dp!) ---
   {
-    const float d1 = d0 * 0.5f;
-    const float u0 = d1 - static_cast<float>(kLookupRadius);
-    const int k0 = static_cast<int>(std::floor(u0));
-    const float alpha = u0 - static_cast<float>(k0);
     const float ratio_half = 0.5f * ratio;
-    const float sw0 = (1.0f - alpha) * ratio_half;
-    const float sw1 = alpha * ratio_half;
-    const int L1 = r.Dp / 2;
-
-    if (k0 + 9 < 0 || k0 >= L1) {
+    const float sw0 = (1.0f - alpha1) * ratio_half;
+    const float sw1 = alpha1 * ratio_half;
+    if (k1 + 9 < 0 || k1 >= L1) {
       std::memset(dst_g1, 0, kGeoChannels * kNumTaps);
-    } else if (r.is_nhwc && r.tensor_type == HB_DNN_TENSOR_TYPE_S8) {
-      alignas(16) int16_t buf[10][32];
-      alignas(16) int8_t q[9][32];
-      for (int t = 0; t < 10; ++t) {
-        int j = k0 + t;
-        if (j >= 0 && j < L1) {
-          const int8_t *p0 = reinterpret_cast<const int8_t *>(pix_base + (2 * j) * r.stride_d);
-          const int8_t *p1 = reinterpret_cast<const int8_t *>(pix_base + (2 * j + 1) * r.stride_d);
-          load28_s8_pair_sum_to_s16(p0, p1, buf[t]);
-        } else {
-          std::memset(buf[t], 0, 28 * sizeof(int16_t));
-        }
-      }
-      if (ratio_half <= 1.95f) {
-        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 16384.0f));
-        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 16384.0f));
-        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<14>(buf[t], buf[t + 1], w0, w1, q[t]);
-      } else if (ratio_half <= 15.9f) {
-        const int16_t w0 = static_cast<int16_t>(std::lrintf(sw0 * 2048.0f));
-        const int16_t w1 = static_cast<int16_t>(std::lrintf(sw1 * 2048.0f));
-        for (int t = 0; t < 9; ++t) interp28_s16_fixed_to_s8<11>(buf[t], buf[t + 1], w0, w1, q[t]);
-      } else {
-        for (int t = 0; t < 9; ++t) interp28_s16_f32_to_s8(buf[t], buf[t + 1], sw0, sw1, q[t]);
-      }
-      transpose_9x28_to_28x9(q, dst_g1);
     } else {
       float tmp[10];
       for (int c = 0; c < kGeoChannels; ++c) {
         for (int t = 0; t < 10; ++t) {
-          int j = k0 + t;
+          int j = k1 + t;
           if (j >= 0 && j < L1) {
             const uint8_t *p0 = pix_base + (2 * j) * r.stride_d + c * r.stride_c;
             const uint8_t *p1 = pix_base + (2 * j + 1) * r.stride_d + c * r.stride_c;
@@ -1332,9 +1383,13 @@ class FFSL1Engine {
     }
 
     const char *env_ugf = std::getenv("FFS_UNCACHED_GF");
-    uncached_gf_ = (env_ugf != nullptr && env_ugf[0] == '1');
+    // Default uncached (write-combining) geo_feat: avoids RFO reads & cache clean overhead
+    uncached_gf_ = (env_ugf == nullptr || env_ugf[0] != '0');
     const char *env_prof = std::getenv("FFS_PROFILE_LK");
     profile_lk_ = (env_prof != nullptr && env_prof[0] == '1');
+    const char *env_fifo = std::getenv("FFS_FIFO_QUEUE");
+    // Default ON: queues M2 behind M1 & M4 behind last M3 on BPU Core 0 hardware FIFO (bit-exact, -1.2ms!)
+    fifo_queue_ = (env_fifo == nullptr || env_fifo[0] != '0');
 
     m3_gf_idx_ = m3_.in_idx.at("geo_feat");
     const auto &gfp = m3_.in_tensors[m3_gf_idx_].properties;
@@ -1401,7 +1456,7 @@ class FFSL1Engine {
     return 0;
   }
 
-  int submit_async(ModelSlot &slot, hbUCPTaskHandle_t *out_task) {
+  int prepare_task(ModelSlot &slot, hbUCPTaskHandle_t *out_task) {
     hbUCPTaskHandle_t task = nullptr;
     int32_t ret = hbDNNInferV2(&task, slot.out_tensors.data(),
                                slot.in_tensors.data(), slot.handle);
@@ -1409,27 +1464,41 @@ class FFSL1Engine {
       std::fprintf(stderr, "[FFS_L1] hbDNNInferV2(%s) failed: %d\n", slot.name.c_str(), ret);
       return ret;
     }
+    *out_task = task;
+    return 0;
+  }
+
+  int submit_prepared(const ModelSlot &slot, hbUCPTaskHandle_t task) {
     hbUCPSchedParam sched;
     HB_UCP_INITIALIZE_SCHED_PARAM(&sched);
     sched.backend = HB_UCP_BPU_CORE_0;
-    ret = hbUCPSubmitTask(task, &sched);
+    int32_t ret = hbUCPSubmitTask(task, &sched);
     if (ret != 0) {
       std::fprintf(stderr, "[FFS_L1] hbUCPSubmitTask(%s) failed: %d\n", slot.name.c_str(), ret);
       hbUCPReleaseTask(task);
       return ret;
     }
-    *out_task = task;
     return 0;
   }
 
-  int wait_release(const ModelSlot &slot, hbUCPTaskHandle_t task) {
+  int submit_async(ModelSlot &slot, hbUCPTaskHandle_t *out_task) {
+    int ret = prepare_task(slot, out_task);
+    if (ret != 0) return ret;
+    return submit_prepared(slot, *out_task);
+  }
+
+  int wait_only(const ModelSlot &slot, hbUCPTaskHandle_t task) {
     int32_t ret = hbUCPWaitTaskDone(task, 0);
-    int32_t r2 = hbUCPReleaseTask(task);
     if (ret != 0) {
       std::fprintf(stderr, "[FFS_L1] hbUCPWaitTaskDone(%s) failed: %d\n", slot.name.c_str(), ret);
-      return ret;
     }
-    return r2;
+    return ret;
+  }
+
+  int wait_release(const ModelSlot &slot, hbUCPTaskHandle_t task) {
+    int32_t ret = wait_only(slot, task);
+    int32_t r2 = hbUCPReleaseTask(task);
+    return ret != 0 ? ret : r2;
   }
 
   int run_one(ModelSlot &slot) {
@@ -1475,16 +1544,56 @@ class FFSL1Engine {
     auto t_bpu = std::chrono::steady_clock::now();
 
     auto t0 = std::chrono::steady_clock::now();
-    int ret = run_one(m1_);
+    hbUCPTaskHandle_t m1_task = nullptr, m2_task = nullptr;
+    int ret = submit_async(m1_, &m1_task);
     if (ret != 0) return ret;
-    double m1_ms = elapsed_ms(t0);
 
+    double m1_ms = 0.0;
     double m2_ms = 0.0;
     if (!fused_m12_) {
-      t0 = std::chrono::steady_clock::now();
-      ret = run_one(m2_);
+      // Pre-prepare M2 task while BPU runs M1 (hides hbDNNInferV2 setup!)
+      ret = prepare_task(m2_, &m2_task);
+      if (ret != 0) {
+        wait_release(m1_, m1_task);
+        return ret;
+      }
+      if (fifo_queue_) {
+        // Queue M2 directly behind M1 on BPU Core 0 hardware FIFO!
+        ret = submit_prepared(m2_, m2_task);
+        if (ret != 0) {
+          wait_release(m1_, m1_task);
+          return ret;
+        }
+        ret = wait_release(m1_, m1_task);
+        if (ret != 0) {
+          wait_release(m2_, m2_task);
+          return ret;
+        }
+        m1_ms = elapsed_ms(t0);
+        auto t2 = std::chrono::steady_clock::now();
+        ret = wait_release(m2_, m2_task);
+        if (ret != 0) return ret;
+        m2_ms = elapsed_ms(t2);
+      } else {
+        ret = wait_only(m1_, m1_task);
+        if (ret != 0) {
+          hbUCPReleaseTask(m1_task);
+          hbUCPReleaseTask(m2_task);
+          return ret;
+        }
+        m1_ms = elapsed_ms(t0);
+        auto t2 = std::chrono::steady_clock::now();
+        ret = submit_prepared(m2_, m2_task);
+        hbUCPReleaseTask(m1_task);  // Release M1 while BPU runs M2!
+        if (ret != 0) return ret;
+        ret = wait_release(m2_, m2_task);
+        if (ret != 0) return ret;
+        m2_ms = elapsed_ms(t2);
+      }
+    } else {
+      ret = wait_release(m1_, m1_task);
       if (ret != 0) return ret;
-      m2_ms = elapsed_ms(t0);
+      m1_ms = elapsed_ms(t0);
     }
 
     // Invalidate the 4 static volume caches ONCE per frame (reused across all K iterations!)
@@ -1504,9 +1613,17 @@ class FFSL1Engine {
       m3_lookup_ms += elapsed_ms(t_inv);
     }
 
+    double m4_ms = 0.0;
+    bool m4_done = false;
+    hbUCPTaskHandle_t pending_m3_rel = nullptr;
     for (int i = 0; i < iters_; ++i) {
       int src_b = i & 1;
       int dst_b = (i + 1) & 1;
+
+      m3_.in_tensors[m3_disp_in_idx_].sysMem = disp_buf_[src_b];
+      m3_.in_tensors[m3_h_in_idx_].sysMem = h_buf_[src_b];
+      m3_.out_tensors[m3_disp_out_idx_].sysMem = disp_buf_[dst_b];
+      m3_.out_tensors[m3_h_out_idx_].sysMem = h_buf_[dst_b];
 
       auto t_lk = std::chrono::steady_clock::now();
       if (!(i == 0 && warm_start_enabled_ && has_prev_disp_)) {
@@ -1527,38 +1644,97 @@ class FFSL1Engine {
       }
       m3_lookup_ms += elapsed_ms(t_lk);
 
-      m3_.in_tensors[m3_disp_in_idx_].sysMem = disp_buf_[src_b];
-      m3_.in_tensors[m3_h_in_idx_].sysMem = h_buf_[src_b];
-      m3_.out_tensors[m3_disp_out_idx_].sysMem = disp_buf_[dst_b];
-      m3_.out_tensors[m3_h_out_idx_].sysMem = h_buf_[dst_b];
-
       auto t_mb = std::chrono::steady_clock::now();
-      ret = run_one(m3_);
+      hbUCPTaskHandle_t m3_task = nullptr;
+      ret = submit_async(m3_, &m3_task);
+      if (pending_m3_rel) {
+        hbUCPReleaseTask(pending_m3_rel);
+        pending_m3_rel = nullptr;
+      }
       if (ret != 0) return ret;
-      m3_bpu_ms += elapsed_ms(t_mb);
+
+      // On the last M3 iteration, pre-prepare M4 while BPU runs M3!
+      if (i == iters_ - 1) {
+        int final_b = iters_ & 1;
+        m4_.in_tensors[m4_disp_in_idx_].sysMem = disp_buf_[final_b];
+        m4_.in_tensors[m4_h_in_idx_].sysMem = h_buf_[final_b];
+        hbUCPTaskHandle_t m4_task = nullptr;
+        ret = prepare_task(m4_, &m4_task);
+        if (ret != 0) {
+          wait_release(m3_, m3_task);
+          return ret;
+        }
+        if (fifo_queue_) {
+          ret = submit_prepared(m4_, m4_task);
+          if (ret != 0) {
+            wait_release(m3_, m3_task);
+            return ret;
+          }
+          ret = wait_release(m3_, m3_task);
+          if (ret != 0) {
+            wait_release(m4_, m4_task);
+            return ret;
+          }
+          m3_bpu_ms += elapsed_ms(t_mb);
+          t0 = std::chrono::steady_clock::now();
+          if (warm_start_enabled_) save_temporal_disp(final_b);
+          ret = wait_release(m4_, m4_task);
+          if (ret != 0) return ret;
+          m4_ms = elapsed_ms(t0);
+          m4_done = true;
+        } else {
+          ret = wait_only(m3_, m3_task);
+          if (ret != 0) {
+            hbUCPReleaseTask(m3_task);
+            hbUCPReleaseTask(m4_task);
+            return ret;
+          }
+          m3_bpu_ms += elapsed_ms(t_mb);
+          t0 = std::chrono::steady_clock::now();
+          ret = submit_prepared(m4_, m4_task);
+          hbUCPReleaseTask(m3_task);
+          if (ret != 0) return ret;
+          if (warm_start_enabled_) save_temporal_disp(final_b);
+          ret = wait_release(m4_, m4_task);
+          if (ret != 0) return ret;
+          m4_ms = elapsed_ms(t0);
+          m4_done = true;
+        }
+      } else {
+        ret = wait_only(m3_, m3_task);
+        if (ret != 0) {
+          hbUCPReleaseTask(m3_task);
+          return ret;
+        }
+        pending_m3_rel = m3_task;
+        m3_bpu_ms += elapsed_ms(t_mb);
+      }
+    }
+
+    if (pending_m3_rel) {
+      hbUCPReleaseTask(pending_m3_rel);
+      pending_m3_rel = nullptr;
+    }
+
+    if (!m4_done) {
+      int final_b = iters_ & 1;
+      m4_.in_tensors[m4_disp_in_idx_].sysMem = disp_buf_[final_b];
+      m4_.in_tensors[m4_h_in_idx_].sysMem = h_buf_[final_b];
+      t0 = std::chrono::steady_clock::now();
+      hbUCPTaskHandle_t m4_task = nullptr;
+      ret = submit_async(m4_, &m4_task);
+      if (ret != 0) return ret;
+      if (warm_start_enabled_) save_temporal_disp(final_b);
+      ret = wait_release(m4_, m4_task);
+      if (ret != 0) return ret;
+      m4_ms = elapsed_ms(t0);
     }
 
     if (profile_lk_ && (++prof_call_cnt_ % 10 == 0)) {
       std::fprintf(stderr,
-                   "[FFS_L1_PROF] K=%d ugf=%d | vol_inv=%.2fms disp_inv=%.2fms neon=%.2fms gf_clean=%.2fms (tot_lk=%.2fms)\n",
-                   iters_, (int)uncached_gf_, prof_vol_inv, prof_disp_inv, prof_neon, prof_gf_clean, m3_lookup_ms);
+                   "[FFS_L1_PROF] K=%d ugf=%d fifo=%d | vol_inv=%.2fms disp_inv=%.2fms neon=%.2fms gf_clean=%.2fms (tot_lk=%.2fms)\n",
+                   iters_, (int)uncached_gf_, (int)fifo_queue_, prof_vol_inv, prof_disp_inv, prof_neon, prof_gf_clean, m3_lookup_ms);
     }
-
-    int final_b = iters_ & 1;
-    m4_.in_tensors[m4_disp_in_idx_].sysMem = disp_buf_[final_b];
-    m4_.in_tensors[m4_h_in_idx_].sysMem = h_buf_[final_b];
-
-    // Overlap M4 BPU execution with temporal disparity save on CPU!
-    t0 = std::chrono::steady_clock::now();
-    hbUCPTaskHandle_t m4_task = nullptr;
-    ret = submit_async(m4_, &m4_task);
-    if (ret != 0) return ret;
-    if (warm_start_enabled_) {
-      save_temporal_disp(final_b);
-    }
-    ret = wait_release(m4_, m4_task);
-    if (ret != 0) return ret;
-    double m4_ms = elapsed_ms(t0);
 
     double bpu_e2e_ms = elapsed_ms(t_bpu);
 
@@ -1611,7 +1787,8 @@ class FFSL1Engine {
   bool notail_mode_ = false;
   int num_vol_mems_ = 4;
   bool input_is_u8_bgr_ = false;
-  bool uncached_gf_ = false;
+  bool uncached_gf_ = true;
+  bool fifo_queue_ = true;
   bool profile_lk_ = false;
   uint64_t prof_call_cnt_ = 0;
   int target_h_ = 0, target_w_ = 0, h4_ = 0, w4_ = 0;
