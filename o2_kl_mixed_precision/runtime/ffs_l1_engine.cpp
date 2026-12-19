@@ -1046,6 +1046,8 @@ struct LookupJob {
   VolDesc g0, g1, c0, c1;
   RawGeoDesc raw_geo;
   bool notail_mode = false;
+  float *packed_geo = nullptr;  // Optional [H4, 28, W4, Dp] FP32 pre-transposed geo_vol_raw (1x/frame)
+  int task_kind = 0;            // 0 = lookup, 1 = pretranspose_raw_geo
   const uint8_t *disp_base = nullptr;
   int64_t disp_stride_y = 0;
   uint8_t *gf_base = nullptr;
@@ -1056,6 +1058,230 @@ struct LookupJob {
   int H4 = 0, W4 = 0;
   bool dst_nhwc_s8 = true;
 };
+
+// 1x/frame parallel L1-tiled pre-transpose:
+//   NCHW FP32 geo_vol_raw [Dp, 28, H4, W4] -> packed_geo [H4, 28, W4, Dp]
+// Eliminates 4KB cache-set aliasing on Tier B (stride_c = 49152B = 12*4KB) & unlocks contiguous NEON reads!
+static void run_pretranspose_raw_geo(const LookupJob &job, int y_begin, int y_end) {
+  const RawGeoDesc &r = job.raw_geo;
+  const int W4 = job.W4;
+  const int Dp = r.Dp;
+  std::vector<float> l1_buf(static_cast<size_t>(Dp) * W4);
+  const size_t row_bytes = static_cast<size_t>(W4) * sizeof(float);
+
+  for (int y = y_begin; y < y_end; ++y) {
+    const uint8_t *y_base = r.base + y * r.stride_y;
+    for (int c = 0; c < kGeoChannels; ++c) {
+      const uint8_t *yc_base = y_base + c * r.stride_c;
+      // 1. Sequential per-depth copy into L1D buffer [Dp, W4]
+      for (int d = 0; d < Dp; ++d) {
+        std::memcpy(l1_buf.data() + static_cast<size_t>(d) * W4, yc_base + d * r.stride_d, row_bytes);
+      }
+      // 2. 4x4 NEON block transpose [Dp, W4] -> [W4, Dp] contiguous write
+      float *dst = job.packed_geo + (static_cast<size_t>(y) * kGeoChannels + c) * W4 * Dp;
+#if FFS_HAS_NEON
+      const int D4 = Dp & ~3;
+      const int W4_4 = W4 & ~3;
+      for (int x = 0; x < W4_4; x += 4) {
+        float *dx0 = dst + static_cast<size_t>(x + 0) * Dp;
+        float *dx1 = dst + static_cast<size_t>(x + 1) * Dp;
+        float *dx2 = dst + static_cast<size_t>(x + 2) * Dp;
+        float *dx3 = dst + static_cast<size_t>(x + 3) * Dp;
+        for (int d = 0; d < D4; d += 4) {
+          float32x4_t r0 = vld1q_f32(l1_buf.data() + static_cast<size_t>(d + 0) * W4 + x);
+          float32x4_t r1 = vld1q_f32(l1_buf.data() + static_cast<size_t>(d + 1) * W4 + x);
+          float32x4_t r2 = vld1q_f32(l1_buf.data() + static_cast<size_t>(d + 2) * W4 + x);
+          float32x4_t r3 = vld1q_f32(l1_buf.data() + static_cast<size_t>(d + 3) * W4 + x);
+          float32x4_t t0 = vtrn1q_f32(r0, r1);
+          float32x4_t t1 = vtrn2q_f32(r0, r1);
+          float32x4_t t2 = vtrn1q_f32(r2, r3);
+          float32x4_t t3 = vtrn2q_f32(r2, r3);
+          vst1q_f32(dx0 + d, vcombine_f32(vget_low_f32(t0), vget_low_f32(t2)));
+          vst1q_f32(dx1 + d, vcombine_f32(vget_low_f32(t1), vget_low_f32(t3)));
+          vst1q_f32(dx2 + d, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
+          vst1q_f32(dx3 + d, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
+        }
+        for (int d = D4; d < Dp; ++d) {
+          dx0[d] = l1_buf[static_cast<size_t>(d) * W4 + x + 0];
+          dx1[d] = l1_buf[static_cast<size_t>(d) * W4 + x + 1];
+          dx2[d] = l1_buf[static_cast<size_t>(d) * W4 + x + 2];
+          dx3[d] = l1_buf[static_cast<size_t>(d) * W4 + x + 3];
+        }
+      }
+      for (int x = W4_4; x < W4; ++x) {
+        float *dx = dst + static_cast<size_t>(x) * Dp;
+        for (int d = 0; d < Dp; ++d) dx[d] = l1_buf[static_cast<size_t>(d) * W4 + x];
+      }
+#else
+      for (int x = 0; x < W4; ++x) {
+        float *dx = dst + static_cast<size_t>(x) * Dp;
+        for (int d = 0; d < Dp; ++d) dx[d] = l1_buf[static_cast<size_t>(d) * W4 + x];
+      }
+#endif
+    }
+  }
+}
+
+// Fast channel-outer NCHW FP32 lookup from pre-transposed packed_geo [H4, 28, W4, Dp] + c0 [H4, W4, 1, W4]
+// 100% L1D contiguous reads + 100% contiguous W4*4B streaming writes per channel (zero scatter, bit-exact!)
+static void run_lookup_rows_packed_f32(const LookupJob &job, int y_begin, int y_end) {
+  const int W4 = job.W4;
+  const int Dp = job.raw_geo.Dp;
+  const int L1 = Dp / 2;
+  const float r_scale = job.raw_geo.scale;
+  const float r_scale_half = 0.5f * r_scale;
+  const VolDesc &c0 = job.c0;
+  const int C0L = c0.L;
+  const int C0L1 = C0L / 2;
+  const float c_scale = c0.scale;
+  const float c_scale_half = 0.5f * c_scale;
+  const size_t row_bytes = static_cast<size_t>(W4) * sizeof(float);
+
+  constexpr int kMaxW = 256;
+  int k0_arr[kMaxW], k1_arr[kMaxW], ck0_arr[kMaxW], ck1_arr[kMaxW];
+  float sw0_0[kMaxW], sw1_0[kMaxW], sw0_1[kMaxW], sw1_1[kMaxW];
+  float csw0_0[kMaxW], csw1_0[kMaxW], csw0_1[kMaxW], csw1_1[kMaxW];
+  alignas(64) float out0[kNumTaps][kMaxW];
+  alignas(64) float out1[kNumTaps][kMaxW];
+  float tmp10[10], tap9[kNumTaps];
+
+  for (int y = y_begin; y < y_end; ++y) {
+    const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
+    const int64_t y_off = y * job.gf_stride_1;
+
+    // 1. Precompute per-x coordinates & linear weights once per row
+    for (int x = 0; x < W4; ++x) {
+      const float d0 = disp_row[x];
+      const float u0 = d0 - static_cast<float>(kLookupRadius);
+      const int k0 = static_cast<int>(std::floor(u0));
+      const float a0 = u0 - static_cast<float>(k0);
+      k0_arr[x] = k0;
+      sw0_0[x] = (1.0f - a0) * r_scale;
+      sw1_0[x] = a0 * r_scale;
+
+      const float d1 = d0 * 0.5f;
+      const float u1 = d1 - static_cast<float>(kLookupRadius);
+      const int k1 = static_cast<int>(std::floor(u1));
+      const float a1 = u1 - static_cast<float>(k1);
+      k1_arr[x] = k1;
+      sw0_1[x] = (1.0f - a1) * r_scale_half;
+      sw1_1[x] = a1 * r_scale_half;
+
+      const float x0 = static_cast<float>(x) - d0;
+      const float cu0 = x0 - static_cast<float>(kLookupRadius);
+      const int ck0 = static_cast<int>(std::floor(cu0));
+      const float ca0 = cu0 - static_cast<float>(ck0);
+      ck0_arr[x] = ck0;
+      csw0_0[x] = (1.0f - ca0) * c_scale;
+      csw1_0[x] = ca0 * c_scale;
+
+      const float x1 = x0 * 0.5f;
+      const float cu1 = x1 - static_cast<float>(kLookupRadius);
+      const int ck1 = static_cast<int>(std::floor(cu1));
+      const float ca1 = cu1 - static_cast<float>(ck1);
+      ck1_arr[x] = ck1;
+      csw0_1[x] = (1.0f - ca1) * c_scale_half;
+      csw1_1[x] = ca1 * c_scale_half;
+    }
+
+    // 2. Channel-outer geo lookup (28 channels, lvl0 + lvl1 simultaneously)
+    for (int c = 0; c < kGeoChannels; ++c) {
+      const float *yc_base = job.packed_geo + (static_cast<size_t>(y) * kGeoChannels + c) * W4 * Dp;
+      for (int x = 0; x < W4; ++x) {
+        const float *row = yc_base + static_cast<size_t>(x) * Dp;
+        // lvl0
+        const int k0 = k0_arr[x];
+        if (k0 >= 0 && k0 + 9 < Dp) {
+          interp9_f32_to_f32(row + k0, sw0_0[x], sw1_0[x], tap9);
+        } else if (k0 + 9 < 0 || k0 >= Dp) {
+          std::memset(tap9, 0, sizeof(tap9));
+        } else {
+          load10_padded_f32(row, Dp, k0, tmp10);
+          interp9_f32_to_f32(tmp10, sw0_0[x], sw1_0[x], tap9);
+        }
+        for (int t = 0; t < kNumTaps; ++t) out0[t][x] = tap9[t];
+
+        // lvl1 (exact 2-tap sum of lvl0)
+        const int k1 = k1_arr[x];
+        if (k1 >= 0 && k1 + 9 < L1) {
+          const float *p = row + 2 * k1;
+#if FFS_HAS_NEON
+          float32x4x2_t v0 = vld2q_f32(p);
+          float32x4x2_t v1 = vld2q_f32(p + 8);
+          vst1q_f32(tmp10 + 0, vaddq_f32(v0.val[0], v0.val[1]));
+          vst1q_f32(tmp10 + 4, vaddq_f32(v1.val[0], v1.val[1]));
+          tmp10[8] = p[16] + p[17];
+          tmp10[9] = p[18] + p[19];
+#else
+          for (int t = 0; t < 10; ++t) tmp10[t] = p[2 * t] + p[2 * t + 1];
+#endif
+          interp9_f32_to_f32(tmp10, sw0_1[x], sw1_1[x], tap9);
+        } else if (k1 + 9 < 0 || k1 >= L1) {
+          std::memset(tap9, 0, sizeof(tap9));
+        } else {
+          for (int t = 0; t < 10; ++t) {
+            int j = k1 + t;
+            tmp10[t] = (j >= 0 && j < L1) ? (row[2 * j] + row[2 * j + 1]) : 0.0f;
+          }
+          interp9_f32_to_f32(tmp10, sw0_1[x], sw1_1[x], tap9);
+        }
+        for (int t = 0; t < kNumTaps; ++t) out1[t][x] = tap9[t];
+      }
+      // Stream contiguous W4*4B rows straight to NCHW geo_feat
+      const int ch0_base = c * kNumTaps;
+      const int ch1_base = 261 + c * kNumTaps;
+      for (int t = 0; t < kNumTaps; ++t) {
+        std::memcpy(job.gf_base + (ch0_base + t) * job.gf_stride_0 + y_off, out0[t], row_bytes);
+        std::memcpy(job.gf_base + (ch1_base + t) * job.gf_stride_0 + y_off, out1[t], row_bytes);
+      }
+    }
+
+    // 3. init_corr_lvl0 (ch 252..260) & init_corr_lvl1 (ch 513..521)
+    const uint8_t *c0_y_base = c0.base + y * c0.stride_y;
+    for (int x = 0; x < W4; ++x) {
+      const float *crow = reinterpret_cast<const float *>(c0_y_base + x * c0.stride_x);
+      const int ck0 = ck0_arr[x];
+      if (ck0 >= 0 && ck0 + 9 < C0L) {
+        interp9_f32_to_f32(crow + ck0, csw0_0[x], csw1_0[x], tap9);
+      } else if (ck0 + 9 < 0 || ck0 >= C0L) {
+        std::memset(tap9, 0, sizeof(tap9));
+      } else {
+        load10_padded_f32(crow, C0L, ck0, tmp10);
+        interp9_f32_to_f32(tmp10, csw0_0[x], csw1_0[x], tap9);
+      }
+      for (int t = 0; t < kNumTaps; ++t) out0[t][x] = tap9[t];
+
+      const int ck1 = ck1_arr[x];
+      if (ck1 >= 0 && ck1 + 9 < C0L1) {
+        const float *p = crow + 2 * ck1;
+#if FFS_HAS_NEON
+        float32x4x2_t v0 = vld2q_f32(p);
+        float32x4x2_t v1 = vld2q_f32(p + 8);
+        vst1q_f32(tmp10 + 0, vaddq_f32(v0.val[0], v0.val[1]));
+        vst1q_f32(tmp10 + 4, vaddq_f32(v1.val[0], v1.val[1]));
+        tmp10[8] = p[16] + p[17];
+        tmp10[9] = p[18] + p[19];
+#else
+        for (int t = 0; t < 10; ++t) tmp10[t] = p[2 * t] + p[2 * t + 1];
+#endif
+        interp9_f32_to_f32(tmp10, csw0_1[x], csw1_1[x], tap9);
+      } else if (ck1 + 9 < 0 || ck1 >= C0L1) {
+        std::memset(tap9, 0, sizeof(tap9));
+      } else {
+        for (int t = 0; t < 10; ++t) {
+          int j = ck1 + t;
+          tmp10[t] = (j >= 0 && j < C0L1) ? (crow[2 * j] + crow[2 * j + 1]) : 0.0f;
+        }
+        interp9_f32_to_f32(tmp10, csw0_1[x], csw1_1[x], tap9);
+      }
+      for (int t = 0; t < kNumTaps; ++t) out1[t][x] = tap9[t];
+    }
+    for (int t = 0; t < kNumTaps; ++t) {
+      std::memcpy(job.gf_base + (252 + t) * job.gf_stride_0 + y_off, out0[t], row_bytes);
+      std::memcpy(job.gf_base + (513 + t) * job.gf_stride_0 + y_off, out1[t], row_bytes);
+    }
+  }
+}
 
 static void run_lookup_rows(const LookupJob &job, int y_begin, int y_end) {
   const int W4 = job.W4;
@@ -1091,10 +1317,11 @@ static void run_lookup_rows(const LookupJob &job, int y_begin, int y_end) {
         }
       }
     }
+  } else if (job.notail_mode && job.packed_geo != nullptr &&
+             job.gf_stride_2 == static_cast<int64_t>(sizeof(float)) &&
+             job.c0.tensor_type == HB_DNN_TENSOR_TYPE_F32 && job.W4 <= 256) {
+    run_lookup_rows_packed_f32(job, y_begin, y_end);
   } else {
-    // Unstripped NCHW FP32 [1, 522, H4, W4]
-    // Tile 16 pixels (= 64B = 1 ARMv8 cache line!) in L1-resident buffer before
-    // writing contiguous 64-byte bursts per channel -> eliminates 4KB cache-set aliasing & TLB thrash!
     constexpr int kTileX = 16;
     alignas(64) float tile_buf[kTotalGeoFeatCh * kTileX];  // 33.4 KB (fits in L1D!)
     float pix_buf[kTotalGeoFeatCh];
@@ -1168,7 +1395,8 @@ class LookupThreadPool {
 
   void run(const LookupJob &job) {
     if (total_threads_ == 1) {
-      run_lookup_rows(job, 0, job.H4);
+      if (job.task_kind == 1) run_pretranspose_raw_geo(job, 0, job.H4);
+      else run_lookup_rows(job, 0, job.H4);
       return;
     }
     const int workers = total_threads_ - 1;
@@ -1183,7 +1411,8 @@ class LookupThreadPool {
     // Main thread executes chunk 0
     int y0 = 0;
     int y1 = (job.H4 * 1) / total_threads_;
-    run_lookup_rows(job, y0, y1);
+    if (job.task_kind == 1) run_pretranspose_raw_geo(job, y0, y1);
+    else run_lookup_rows(job, y0, y1);
 
     // Wait for workers (short spin then cv wait to avoid CPU waste while remaining sub-10us responsive)
     int spin = 0;
@@ -1214,7 +1443,8 @@ class LookupThreadPool {
       }
       int y0 = (job->H4 * tid) / total_threads_;
       int y1 = (job->H4 * (tid + 1)) / total_threads_;
-      run_lookup_rows(*job, y0, y1);
+      if (job->task_kind == 1) run_pretranspose_raw_geo(*job, y0, y1);
+      else run_lookup_rows(*job, y0, y1);
       if (done_count_.fetch_add(1, std::memory_order_acq_rel) + 1 == workers) {
         std::lock_guard<std::mutex> lk(mu_done_);
         cv_done_.notify_one();
@@ -1245,7 +1475,7 @@ class FFSL1Engine {
   static int default_iters_for_hw(int h, int w) {
     if (h <= 256 && w <= 320) return 8;  // Tier C (256x320) default K=8
     if (h <= 384 && w <= 512) return 6;  // Tier B (384x512) default K=6
-    return 4;                            // Tier A (480x736) default K=4
+    return 6;                            // Tier A (480x736) default K=6
   }
 
   int init(const char *m1_or_m12_path, const char *m2_path_or_null,
@@ -1565,6 +1795,22 @@ class FFSL1Engine {
       return -22;
     }
 
+    const char *env_pg = std::getenv("FFS_PACKED_GEO");
+    const bool enable_pg = (env_pg == nullptr || env_pg[0] != '0');
+    if (enable_pg && notail_mode_ && !lookup_job_.dst_nhwc_s8 &&
+        !lookup_job_.raw_geo.is_nhwc &&
+        lookup_job_.raw_geo.tensor_type == HB_DNN_TENSOR_TYPE_F32 &&
+        lookup_job_.raw_geo.stride_x == static_cast<int64_t>(sizeof(float)) &&
+        lookup_job_.c0.tensor_type == HB_DNN_TENSOR_TYPE_F32 &&
+        lookup_job_.gf_stride_2 == static_cast<int64_t>(sizeof(float)) &&
+        w4_ <= 256) {
+      packed_geo_buf_.resize(static_cast<size_t>(h4_) * kGeoChannels * w4_ * lookup_job_.raw_geo.Dp);
+      lookup_job_.packed_geo = packed_geo_buf_.data();
+    } else {
+      packed_geo_buf_.clear();
+      lookup_job_.packed_geo = nullptr;
+    }
+
     m3_disp_in_idx_ = m3_.in_idx.at("disp_in");
     m3_h_in_idx_ = m3_.in_idx.at("h_in");
     m3_disp_out_idx_ = m3_.out_idx.at("disp_out");
@@ -1593,9 +1839,10 @@ class FFSL1Engine {
     prev_disp_q_.assign(static_cast<size_t>(h4_) * w4_, 0.0f);
 
     std::fprintf(stderr,
-                 "[FFS_L1] Initialized %dx%d (H4=%d, W4=%d) | fused_m12=%d | notail=%d | u8_bgr=%d | "
+                 "[FFS_L1] Initialized %dx%d (H4=%d, W4=%d) | fused_m12=%d | notail=%d | packed_geo=%d | u8_bgr=%d | "
                  "geo_feat=%s (scale=%.6f) | vol_type=%d (g_s=%.6f c0_s=%.6f)\n",
-                 target_h_, target_w_, h4_, w4_, (int)fused_m12_, (int)notail_mode_, (int)input_is_u8_bgr_,
+                 target_h_, target_w_, h4_, w4_, (int)fused_m12_, (int)notail_mode_,
+                 (int)(lookup_job_.packed_geo != nullptr), (int)input_is_u8_bgr_,
                  lookup_job_.dst_nhwc_s8 ? "NHWC_S8" : "NCHW_F32",
                  1.0f / lookup_job_.inv_dst_scale,
                  notail_mode_ ? lookup_job_.raw_geo.tensor_type : lookup_job_.g0.tensor_type,
@@ -1744,16 +1991,23 @@ class FFSL1Engine {
       m1_ms = elapsed_ms(t0);
     }
 
-    // Invalidate the 4 static volume caches ONCE per frame (reused across all K iterations!)
+    // Invalidate the static volume caches ONCE per frame (reused across all K iterations!)
     double m3_lookup_ms = 0.0;
     double m3_bpu_ms = 0.0;
-    double prof_vol_inv = 0.0, prof_disp_inv = 0.0, prof_neon = 0.0, prof_gf_clean = 0.0;
+    double prof_vol_inv = 0.0, prof_pretrans = 0.0, prof_disp_inv = 0.0, prof_neon = 0.0, prof_gf_clean = 0.0;
     if (iters_ > 0) {
       auto t_inv = std::chrono::steady_clock::now();
       for (int v = 0; v < num_vol_mems_; ++v) {
         hbUCPMemFlush(&vol_mems_[v], HB_SYS_MEM_CACHE_INVALIDATE);
       }
       prof_vol_inv = elapsed_ms(t_inv);
+      if (lookup_job_.packed_geo != nullptr) {
+        auto t_pt = std::chrono::steady_clock::now();
+        lookup_job_.task_kind = 1;
+        pool_->run(lookup_job_);
+        lookup_job_.task_kind = 0;
+        prof_pretrans = elapsed_ms(t_pt);
+      }
       if (warm_start_enabled_ && has_prev_disp_) {
         hbUCPMemFlush(&disp_buf_[0], HB_SYS_MEM_CACHE_INVALIDATE);
         apply_temporal_warm_start();
@@ -1880,8 +2134,9 @@ class FFSL1Engine {
 
     if (profile_lk_ && (++prof_call_cnt_ % 10 == 0)) {
       std::fprintf(stderr,
-                   "[FFS_L1_PROF] K=%d ugf=%d fifo=%d | vol_inv=%.2fms disp_inv=%.2fms neon=%.2fms gf_clean=%.2fms (tot_lk=%.2fms)\n",
-                   iters_, (int)uncached_gf_, (int)fifo_queue_, prof_vol_inv, prof_disp_inv, prof_neon, prof_gf_clean, m3_lookup_ms);
+                   "[FFS_L1_PROF] K=%d ugf=%d fifo=%d pg=%d | vol_inv=%.2fms pretrans=%.2fms disp_inv=%.2fms neon=%.2fms gf_clean=%.2fms (tot_lk=%.2fms)\n",
+                   iters_, (int)uncached_gf_, (int)fifo_queue_, (int)(lookup_job_.packed_geo != nullptr),
+                   prof_vol_inv, prof_pretrans, prof_disp_inv, prof_neon, prof_gf_clean, m3_lookup_ms);
     }
 
     double bpu_e2e_ms = elapsed_ms(t_bpu);
@@ -1922,6 +2177,8 @@ class FFSL1Engine {
       hbUCPFree(&mem);
     }
     owned_mems_.clear();
+    packed_geo_buf_.clear();
+    lookup_job_.packed_geo = nullptr;
     if (packed_) {
       hbDNNRelease(packed_);
       packed_ = nullptr;
@@ -1963,6 +2220,7 @@ class FFSL1Engine {
   float warm_alpha_ = 0.7f;
   bool has_prev_disp_ = false;
   std::vector<float> prev_disp_q_;
+  std::vector<float> packed_geo_buf_;
 
   bool initialized_ = false;
 };
