@@ -1093,38 +1093,49 @@ static void run_lookup_rows(const LookupJob &job, int y_begin, int y_end) {
     }
   } else {
     // Unstripped NCHW FP32 [1, 522, H4, W4]
+    // Tile 16 pixels (= 64B = 1 ARMv8 cache line!) in L1-resident buffer before
+    // writing contiguous 64-byte bursts per channel -> eliminates 4KB cache-set aliasing & TLB thrash!
+    constexpr int kTileX = 16;
+    alignas(64) float tile_buf[kTotalGeoFeatCh * kTileX];  // 33.4 KB (fits in L1D!)
     float pix_buf[kTotalGeoFeatCh];
-    if (job.notail_mode) {
-      for (int y = y_begin; y < y_end; ++y) {
-        const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
-        for (int x = 0; x < W4; ++x) {
+    for (int y = y_begin; y < y_end; ++y) {
+      const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
+      const int64_t y_off = y * job.gf_stride_1;
+      for (int x0 = 0; x0 < W4; x0 += kTileX) {
+        const int x_end = std::min(x0 + kTileX, W4);
+        const int nx = x_end - x0;
+        for (int xi = 0; xi < nx; ++xi) {
+          const int x = x0 + xi;
           const float d0 = disp_row[x];
-          const float x0 = static_cast<float>(x) - d0;
-          const float x1 = x0 * 0.5f;
-          lookup_raw_geo_pixel_to_f32(job.raw_geo, y, x, d0, pix_buf + 0, pix_buf + 261);
-          lookup_vol_pixel_to_f32(job.c0, y, x, x0, pix_buf + 252);
-          lookup_corr_lvl1_to_f32(job.c0, y, x, x1, pix_buf + 513);
-          const int64_t yx_off = y * job.gf_stride_1 + x * job.gf_stride_2;
+          const float u_x0 = static_cast<float>(x) - d0;
+          const float u_x1 = u_x0 * 0.5f;
+          if (job.notail_mode) {
+            lookup_raw_geo_pixel_to_f32(job.raw_geo, y, x, d0, pix_buf + 0, pix_buf + 261);
+            lookup_vol_pixel_to_f32(job.c0, y, x, u_x0, pix_buf + 252);
+            lookup_corr_lvl1_to_f32(job.c0, y, x, u_x1, pix_buf + 513);
+          } else {
+            const float d1 = d0 * 0.5f;
+            lookup_vol_pixel_to_f32(job.g0, y, x, d0, pix_buf + 0);
+            lookup_vol_pixel_to_f32(job.c0, y, x, u_x0, pix_buf + 252);
+            lookup_vol_pixel_to_f32(job.g1, y, x, d1, pix_buf + 261);
+            lookup_vol_pixel_to_f32(job.c1, y, x, u_x1, pix_buf + 513);
+          }
           for (int ch = 0; ch < kTotalGeoFeatCh; ++ch) {
-            *reinterpret_cast<float *>(job.gf_base + ch * job.gf_stride_0 + yx_off) = pix_buf[ch];
+            tile_buf[ch * kTileX + xi] = pix_buf[ch];
           }
         }
-      }
-    } else {
-      for (int y = y_begin; y < y_end; ++y) {
-        const float *disp_row = reinterpret_cast<const float *>(job.disp_base + y * job.disp_stride_y);
-        for (int x = 0; x < W4; ++x) {
-          const float d0 = disp_row[x];
-          const float d1 = d0 * 0.5f;
-          const float x0 = static_cast<float>(x) - d0;
-          const float x1 = x0 * 0.5f;
-          lookup_vol_pixel_to_f32(job.g0, y, x, d0, pix_buf + 0);
-          lookup_vol_pixel_to_f32(job.c0, y, x, x0, pix_buf + 252);
-          lookup_vol_pixel_to_f32(job.g1, y, x, d1, pix_buf + 261);
-          lookup_vol_pixel_to_f32(job.c1, y, x, x1, pix_buf + 513);
-          const int64_t yx_off = y * job.gf_stride_1 + x * job.gf_stride_2;
+        const int64_t yx0_off = y_off + x0 * job.gf_stride_2;
+        if (job.gf_stride_2 == static_cast<int64_t>(sizeof(float))) {
+          const size_t nbytes = static_cast<size_t>(nx) * sizeof(float);
           for (int ch = 0; ch < kTotalGeoFeatCh; ++ch) {
-            *reinterpret_cast<float *>(job.gf_base + ch * job.gf_stride_0 + yx_off) = pix_buf[ch];
+            std::memcpy(job.gf_base + ch * job.gf_stride_0 + yx0_off, &tile_buf[ch * kTileX], nbytes);
+          }
+        } else {
+          for (int ch = 0; ch < kTotalGeoFeatCh; ++ch) {
+            uint8_t *dst_c = job.gf_base + ch * job.gf_stride_0 + yx0_off;
+            for (int xi = 0; xi < nx; ++xi) {
+              *reinterpret_cast<float *>(dst_c + xi * job.gf_stride_2) = tile_buf[ch * kTileX + xi];
+            }
           }
         }
       }
@@ -1521,13 +1532,9 @@ class FFSL1Engine {
     m3_gf_idx_ = m3_.in_idx.at("geo_feat");
     const auto &gfp = m3_.in_tensors[m3_gf_idx_].properties;
     const bool is_nhwc_s8_gf = (gfp.tensorType == HB_DNN_TENSOR_TYPE_S8 && gfp.validShape.dimensionSize[3] == kTotalGeoFeatCh);
-    // Uncached write-combining is ONLY fast for contiguous NHWC S8 writes; NCHW FP32 strided writes MUST be cached!
+    // Default uncached (write-combining) geo_feat: now writes 64-byte full cache-line bursts for both NHWC S8 & NCHW F32!
     const char *env_ugf = std::getenv("FFS_UNCACHED_GF");
-    if (env_ugf != nullptr) {
-      uncached_gf_ = (env_ugf[0] != '0');
-    } else {
-      uncached_gf_ = is_nhwc_s8_gf;
-    }
+    uncached_gf_ = (env_ugf == nullptr || env_ugf[0] != '0');
     const char *env_prof = std::getenv("FFS_PROFILE_LK");
     profile_lk_ = (env_prof != nullptr && env_prof[0] == '1');
     const char *env_fifo = std::getenv("FFS_FIFO_QUEUE");
