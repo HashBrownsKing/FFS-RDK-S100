@@ -1518,22 +1518,27 @@ class FFSL1Engine {
       m3_.in_tensors[ii].sysMem = m1_.out_tensors[oi].sysMem;
     }
 
+    m3_gf_idx_ = m3_.in_idx.at("geo_feat");
+    const auto &gfp = m3_.in_tensors[m3_gf_idx_].properties;
+    const bool is_nhwc_s8_gf = (gfp.tensorType == HB_DNN_TENSOR_TYPE_S8 && gfp.validShape.dimensionSize[3] == kTotalGeoFeatCh);
+    // Uncached write-combining is ONLY fast for contiguous NHWC S8 writes; NCHW FP32 strided writes MUST be cached!
     const char *env_ugf = std::getenv("FFS_UNCACHED_GF");
-    // Default uncached (write-combining) geo_feat: avoids RFO reads & cache clean overhead
-    uncached_gf_ = (env_ugf == nullptr || env_ugf[0] != '0');
+    if (env_ugf != nullptr) {
+      uncached_gf_ = (env_ugf[0] != '0');
+    } else {
+      uncached_gf_ = is_nhwc_s8_gf;
+    }
     const char *env_prof = std::getenv("FFS_PROFILE_LK");
     profile_lk_ = (env_prof != nullptr && env_prof[0] == '1');
     const char *env_fifo = std::getenv("FFS_FIFO_QUEUE");
     // Default ON: queues M2 behind M1 & M4 behind last M3 on BPU Core 0 hardware FIFO (bit-exact, -1.2ms!)
     fifo_queue_ = (env_fifo == nullptr || env_fifo[0] != '0');
 
-    m3_gf_idx_ = m3_.in_idx.at("geo_feat");
-    const auto &gfp = m3_.in_tensors[m3_gf_idx_].properties;
     if ((ret = alloc_mem(gfp.alignedByteSize, !uncached_gf_, &geo_feat_mem_)) != 0) return ret;
     m3_.in_tensors[m3_gf_idx_].sysMem = geo_feat_mem_;
     lookup_job_.gf_base = static_cast<uint8_t *>(geo_feat_mem_.virAddr);
 
-    if (gfp.tensorType == HB_DNN_TENSOR_TYPE_S8 && gfp.validShape.dimensionSize[3] == kTotalGeoFeatCh) {
+    if (is_nhwc_s8_gf) {
       lookup_job_.dst_nhwc_s8 = true;
       lookup_job_.gf_stride_0 = gfp.stride[1];  // y stride
       lookup_job_.gf_stride_1 = gfp.stride[2];  // x stride
