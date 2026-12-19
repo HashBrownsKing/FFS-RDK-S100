@@ -1,0 +1,79 @@
+{
+  "camera": "Intel RealSense Depth Camera D555",
+  "ir_resolution": "1280x720",
+  "rgb_resolution": "1280x800",
+  "z16_valid_pct": 87.48,
+  "z16_p02_p50_p98_mm": [
+    839.0,
+    2029.0,
+    3762.0
+  ],
+  "timestamp": "2026-12-19 21:54:23 CST",
+  "tiers": {
+    "tierA": {
+      "model_resolution": "480x736",
+      "output_resolution": "1280x720",
+      "iters": 6,
+      "disp_p02_p50_p98_px": [
+        11.25,
+        29.75,
+        71.91
+      ],
+      "timings": {
+        "M1_ms": 56.08,
+        "M2_ms": 67.38,
+        "M3_lookup_ms": 57.67,
+        "M3_bpu_ms": 45.47,
+        "M4_ms": 2.47,
+        "bpu_e2e_ms": 229.08,
+        "bpu_fps": 4.37,
+        "upsample_to_cam_ms": 8.77
+      }
+    },
+    "tierB": {
+      "model_resolution": "384x512",
+      "output_resolution": "1280x720",
+      "iters": 6,
+      "disp_p02_p50_p98_px": [
+        11.31,
+        29.93,
+        71.24
+      ],
+      "timings": {
+        "M1_ms": 10.98,
+        "M2_ms": 22.59,
+        "M3_lookup_ms": 29.84,
+        "M3_bpu_ms": 26.14,
+        "M4_ms": 1.23,
+        "bpu_e2e_ms": 90.79,
+        "bpu_fps": 11.01,
+        "upsample_to_cam_ms": 7.03
+      }
+    },
+    "tierC": {
+      "model_resolution": "256x320",
+      "output_resolution": "1280x720",
+      "iters": 8,
+      "disp_p02_p50_p98_px": [
+        13.05,
+        30.04,
+        69.33
+      ],
+      "timings": {
+        "M1_ms": 6.1,
+        "M2_ms": 9.5,
+        "M3_lookup_ms": 16.03,
+        "M3_bpu_ms": 24.04,
+        "M4_ms": 0.64,
+        "bpu_e2e_ms": 56.31,
+        "bpu_fps": 17.76,
+        "upsample_to_cam_ms": 6.3
+      }
+    }
+  },
+  "vis_colormap": {
+    "colormap": "TURBO",
+    "vmin_px": 10.69,
+    "vmax_px": 74.23
+  }
+}
